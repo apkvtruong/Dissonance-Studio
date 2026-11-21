@@ -4,26 +4,23 @@ An interactive app for deriving consonant intervals and chords from sound spectr
 
 Given any sound spectrum (set of partials), Dissonance Studio computes which intervals and triads sound most consonant—and the results depend entirely on the timbre. Harmonic timbres produce the familiar Western intervals; inharmonic timbres (bells, metallophones) produce entirely different scales. Everything updates live while you edit, and every point on every plot can be heard.
 
-The main version is **`dissonance_studio.py`**.
+The main version is the **`dissonance`** package, launched with **`dissonance_studio.py`**.
 
 ---
 
 ## Features
 
-- **Three voices (A, B, C)**, each with its own spectrum: pick a preset, mirror another voice ("Same as A"), or type partials and amplitudes.
-- **Draggable spectrum editor**: drag a partial sideways to retune it, up or down to re-weight it (Shift: amplitude only, Ctrl: snap to a whole harmonic). Double-click to add a partial, right-click to remove one.
+- **Three voices (A, B, C)**, each with its own spectrum: pick a preset, mirror another voice, edit the partials by dragging or typing, or save your own presets.
 - **Three linked views**
   - **Curve**: dissonance of A with B swept across the ratio range, with consonant minima labelled.
-  - **Surface**: 3D OpenGL dissonance surface over every B and C ratio (flat or shaded).
+  - **Surface**: 3D dissonance surface over every B and C ratio.
   - **Heatmap**: the same triad space from above, with iso-contours.
-- **Ranked results**: the most consonant intervals (by dissonance or by ratio) and triads (within one octave or all voicings). Hovering a row highlights it on the plots, and vice versa.
-- **Hear everything**: click any plot point or list entry to play it; press and drag on the curve or heatmap to glide the pitch smoothly. Playback is click-free, with crossfades and low-latency output.
-- **Inspector**: ratio, cents, nearest 12-TET interval, nearest just ratio (within 12¢), dissonance, and the number of partials the voices share.
-- **Overtone view**: the partials of the last sound on one log-frequency axis, with coinciding partials ringed.
-- **Manual playback** of a note, an interval or a triad at exact ratios.
-- **Export**: publication figures (PDF, SVG, PNG) of all three views through a live, true-size figure editor, and 24-bit WAV files of any sound.
-- **Live analysis**: compiled, multi-threaded Numba kernels recompute while you type or drag; slow jobs are cancelled as soon as a newer edit arrives.
-- Dark and light themes (the light theme uses the colour-blind-safe Okabe–Ito palette).
+- **Ranked results**: the most consonant intervals and triads, linked to the plots.
+- **Hear everything**: click any point or result to play it, or drag on the curve or heatmap to glide the pitch. Sounds can be sustained or plucked, and played as an arpeggio.
+- **Inspector**: cents, nearest 12-TET interval, nearest just ratio, dissonance and shared partials of the last sound, with its overtones shown on one axis.
+- **Fundamental**: type a frequency or pick a note on a piano keyboard.
+- **Export**: publication figures (PDF, SVG, PNG) and 24-bit WAV files.
+- **Live analysis**: compiled, multi-threaded Numba kernels recompute as you edit.
 
 ### Controls
 
@@ -33,8 +30,10 @@ The main version is **`dissonance_studio.py`**.
 | Glide | Press and drag on the curve or heatmap |
 | Pan / zoom | Shift-drag / scroll wheel |
 | Rotate the surface | Drag on the Surface view |
+| Pick the fundamental on a piano | Click the note button beside FUNDAMENTAL Hz; ←/→ semitone, ↑/↓ octave |
 | Re-analyse and reset views | Ctrl+Enter |
 | Replay the last sound | Space |
+| Undo / redo a change to the shown voice | Ctrl+Z / Ctrl+Y |
 | Stop audio | Esc |
 
 ---
@@ -182,7 +181,25 @@ pip install -r requirements.txt
 python dissonance_studio.py
 ```
 
-The first run compiles the Numba kernels and caches them in `__pycache__`; later runs start in about a second. Without Numba the app falls back to plain NumPy, which is much slower.
+The first run compiles the Numba kernels and caches them in `dissonance/__pycache__`; later runs start in about a second. Without Numba the app falls back to plain NumPy, which is much slower. `python -m dissonance` also starts the app.
+
+### Code layout
+
+| Module | Contents |
+|--------|----------|
+| `model.py` | Plomp–Levelt model, Numba kernels, curves, surfaces and their minima |
+| `audio.py` | Synthesis, WAV export and the audio engine |
+| `music.py` | Interval and note names, just ratios, shared partials |
+| `presets.py` | Built-in spectra, spectrum parsing and saved presets |
+| `theme.py` | Palettes, stylesheet and drawing helpers |
+| `widgets.py` | Shared animated controls and the popover |
+| `piano.py` | Piano picker for the fundamental |
+| `spectrum.py` | Spectrum editor and voice cards |
+| `plots.py`, `surface.py` | Curve, overtone and heatmap views; the 3D surface |
+| `results.py` | Ranked results and the inspector |
+| `worker.py` | Background analysis thread |
+| `export.py`, `surface_export.py` | Publication figure export |
+| `main_window.py`, `app.py` | The main window and application entry point |
 
 ### Analysis settings
 
@@ -202,7 +219,7 @@ The repository keeps the earlier versions for reference:
 
 | File | Description |
 |------|-------------|
-| `dissonance_studio.py` | **The main version** |
+| `dissonance/` + `dissonance_studio.py` | **The main version** |
 | `dissonance_calculation.py` | Original calculation script with matplotlib plots |
 | `dissonance_prototype.py` | First prototype with a basic UI |
 
