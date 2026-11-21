@@ -25,6 +25,9 @@ def main():
             pass
     # pyqtgraph caches compiled shaders globally, so every GL widget must share one context group.
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    # Styling a dialog's title bar gives it a native window; without this, Qt also makes its
+    # siblings (the whole main window) native, which makes every repaint far slower.
+    QApplication.setAttribute(Qt.AA_DontCreateNativeWidgetSiblings)
     app = QApplication(sys.argv)
     app.setApplicationName("Dissonance Studio")
     app.setStyle("Fusion")

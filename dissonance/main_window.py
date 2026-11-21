@@ -1222,8 +1222,9 @@ class MainWindow(QMainWindow):
         # Text and style carry over to the next figure; ranges, camera and shading follow the view.
         skip = ("xmin", "xmax", "ymax", "shading") + SURFACE_CAMERA_KEYS
         self._fig_state[kind] = {k: v for k, v in editor.state.items() if k not in skip}
-        if editor.saved_path:
-            path = editor.saved_path
+        path = editor.saved_path
+        editor.deleteLater()
+        if path:
             self._status(f"Figure saved to {Path(path).name}", "GREEN")
             self._notify(f"Figure saved to {Path(path).name}", "ok",
                          ("Show in folder", lambda: reveal_in_folder(path)))
