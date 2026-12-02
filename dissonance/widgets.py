@@ -101,6 +101,22 @@ class Button(QAbstractButton):
         self.updateGeometry()
         self.update()
 
+    def setCompact(self, compact):
+        """Icon only, keeping the label in the tooltip; for tight layouts."""
+        if not self._icon or compact == (self.property("fullText") is not None):
+            return
+        if compact:
+            self.setProperty("fullText", self.text())
+            self.setProperty("fullTip", self.toolTip())
+            self.setToolTip(self.toolTip() or self.text())
+            self.setText("")
+        else:
+            self.setText(self.property("fullText"))
+            self.setToolTip(self.property("fullTip"))
+            self.setProperty("fullText", None)
+        self.updateGeometry()
+        self.update()
+
     def sizeHint(self):
         fm = QFontMetricsF(self._font())
         if not self.text():
@@ -109,6 +125,9 @@ class Button(QAbstractButton):
         return QSize(int(math.ceil(w)), self._h)
 
     def minimumSizeHint(self):
+        # Header buttons may be squeezed to their icon until setCompact() catches up.
+        if self.property("shrinkable") and self._icon:
+            return QSize(self._h, self._h)
         return self.sizeHint()
 
     def _font(self):
@@ -206,6 +225,7 @@ class Segmented(QWidget):
         self._index = 0
         self._hover = -1
         self._stretch = stretch
+        self._compact = False
         self._pos = Tween(self, 0.0, 280, self.update)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
@@ -221,7 +241,25 @@ class Segmented(QWidget):
 
     def _natural(self, i):
         fm = QFontMetricsF(self._font())
+        if self._compact and self._icons[i]:
+            return 46.0
         return fm.horizontalAdvance(self._labels[i]) + 30 + (22 if self._icons[i] else 0)
+
+    def widthFor(self, compact):
+        """Natural width with or without labels."""
+        n = len(self._labels)
+        old, self._compact = self._compact, compact
+        w = sum(self._natural(i) for i in range(n)) + 3 * (n - 1) + 8
+        self._compact = old
+        return int(w)
+
+    def setCompact(self, compact):
+        """Show only the icons (labels move to the tooltip) to save width."""
+        if compact != self._compact:
+            self._compact = compact
+            self.setToolTip(" \u00b7 ".join(self._labels) if compact else "")
+            self.updateGeometry()
+            self.update()
 
     def sizeHint(self):
         n = len(self._labels)
@@ -331,10 +369,10 @@ class Segmented(QWidget):
             if i == self._hover and i != self._index:
                 idle = mix(idle, theme.TEXT, 0.6)
             col = mix(idle, sel, weight)
-            text = self._labels[i]
+            text = "" if self._compact and self._icons[i] else self._labels[i]
             tw = fm.horizontalAdvance(text)
             icon = self._icons[i]
-            total = tw + (22 if icon else 0)
+            total = tw + (22 if text else 16) if icon else tw
             x = r.center().x() - total / 2
             if icon:
                 draw_icon(p, icon, col, QRectF(x, r.top(), 16, r.height()), 16)

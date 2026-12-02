@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from PySide6.QtCore import QMarginsF, QRectF, QSize, QSizeF, QTimer, QUrl, Qt
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QImage, QPageSize, QPainter,
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetricsF, QImage, QPageSize,
+                           QPainter,
                            QPdfWriter)
 from PySide6.QtSvg import QSvgGenerator
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDoubleSpinBox,
@@ -36,18 +37,30 @@ FIG_LABEL_MODES = ["None", "Ratio", "Interval name", "Both"]
 
 FIGURE_COMMON = dict(
     font="Times New Roman", size=9.0, line=1.0, axis=0.8, ticks_in=True,
-    frame=True, grid=False, fill=False, markers=True, cmap="viridis",
+    frame=False, grid=False, fill=False, markers=True, cmap="viridis",
     contours=True, square=False, dpi=600, fmt="pdf", xmin=0.9, xmax=2.3, ymax=0.0,
 )
 FIGURE_DEFAULTS = {
-    "curve": dict(title="", xlabel="Frequency ratio",
-                  ylabel="Sensory dissonance (normalized)", cbar="",
+    "curve": dict(title="", xlabel="Frequency Ratio",
+                  ylabel="Sensory Dissonance (Normalized)", cbar="",
                   labels="Ratio", width=6.0, height=3.5),
-    "heatmap": dict(title="", xlabel="Voice B frequency ratio",
-                    ylabel="Voice C frequency ratio",
-                    cbar="Sensory dissonance (normalized)",
+    "heatmap": dict(title="", xlabel="Voice B Ratio  (B / A)",
+                    ylabel="Voice C Ratio  (C / A)",
+                    cbar="Sensory Dissonance (Normalized)",
                     labels="None", width=4.8, height=4.0),
 }
+
+
+def nice_ticks(lo, hi, target=5):
+    """Round values across [lo, hi], about *target* of them (shared by colour bars)."""
+    span = max(hi - lo, 1e-12)
+    mag = 10 ** np.floor(np.log10(span / target))
+    for m in (1, 2, 2.5, 5, 10):
+        step = m * mag
+        if span / step <= target + 1:
+            break
+    start = np.ceil(lo / step - 1e-9) * step
+    return [round(v, 6) for v in np.arange(start, hi + step * 1e-6, step)]
 
 
 def _figure_label(x, mode):
@@ -111,6 +124,18 @@ def make_figure(kind, data, st, ppi):
                     showValues=values, maxTickLevel=1)
         _pad_axis_label(ax, round(3 * pt))
 
+    def skip_origin_tick(ax, ends=False):
+        """Drop the tick where this axis meets another (the origin, plus the far end with
+        a box frame): two ticks at one corner draw a cross."""
+        tick_values = ax.tickValues
+
+        def without_corners(lo, hi, size):
+            eps = abs(hi - lo) * 1e-6
+            corners = (min(lo, hi), max(lo, hi)) if ends else (min(lo, hi),)
+            return [(s, [v for v in vals if all(abs(v - c) > eps for c in corners)])
+                    for s, vals in tick_values(lo, hi, size)]
+        ax.tickValues = without_corners
+
     w = pg.PlotWidget(background="w")
     w.setFixedSize(round(st["width"] * ppi), round(st["height"] * ppi))
     w.setAntialiasing(True)
@@ -130,6 +155,7 @@ def make_figure(kind, data, st, ppi):
             pi.showAxis(name)
         ax = pi.getAxis(name)
         style_axis(ax, values=name in ("left", "bottom"))
+        skip_origin_tick(ax, ends=st["frame"])
         ax.setGrid(int(0.2 * 255) if st["grid"] and name in ("left", "bottom") else False)
 
     for name, key in (("bottom", "xlabel"), ("left", "ylabel")):
@@ -212,7 +238,15 @@ def make_figure(kind, data, st, ppi):
     for name in ("left", "top", "bottom"):
         bar.getAxis(name).setPen(axis_pen)
     style_axis(bar.axis)
+    # Same design as the surface figure's bar: about five round values, ticks pointing out.
+    bar.axis.setStyle(tickLength=round(3.5 * pt), maxTickLevel=0)
+    bar.axis.setTicks([[(v, f"{v:g}") for v in nice_ticks(lo, hi, 5)], []])
     bar.axis.setWidth(None)
+    # Room above the plot for the label of a tick at the very top of the bar, which
+    # pyqtgraph must also be allowed to draw past the end of the axis.
+    half = QFontMetricsF(font()).height() / 2
+    bar.axis.setStyle(hideOverlappingLabels=int(half) + 2)
+    pi.layout.setContentsMargins(m, m + half, m, m)
     if st["cbar"].strip():
         bar.axis.setLabel(st["cbar"], **css)
     w._keep.append(bar)

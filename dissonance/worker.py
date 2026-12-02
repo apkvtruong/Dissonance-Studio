@@ -8,7 +8,7 @@ from PySide6.QtCore import QThread, Signal
 
 from . import model
 from .model import (Cancelled, compute_curve, compute_dissonance_3d, CURVE_MARGIN,
-                    find_minima_3d, warm_up_kernels)
+                    find_minima_3d, triad_evaluator, warm_up_kernels)
 from .plots import contour_paths
 
 
@@ -88,7 +88,8 @@ class ComputeWorker(QThread):
             spec_a, spec_b, spec_c, ref, mx, p["step_3d"],
             progress=lambda f: self.progress.emit(gen, 0.05 + 0.3 * f), check=check)
         check()
-        self.stage.emit(gen, "surface", dict(x_3d=x3, y_3d=y3, z_3d=z3))
+        diss_at = triad_evaluator((spec_a, spec_b, spec_c), ref, x3, y3, z3)
+        self.stage.emit(gen, "surface", dict(x_3d=x3, y_3d=y3, z_3d=z3, diss_at=diss_at))
 
         tx, ty, tz = find_minima_3d(
             x3, y3, z3, (spec_a, spec_b, spec_c), ref, top_n=None,

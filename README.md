@@ -1,4 +1,4 @@
-# Dissonance Studio
+﻿# Dissonance Studio
 
 An interactive app for deriving consonant intervals and chords from sound spectra, using the psychoacoustic model of sensory dissonance developed by Plomp, Levelt, and Sethares.
 
@@ -16,11 +16,11 @@ The main version is the **`dissonance`** package, launched with **`dissonance_st
   - **Surface**: 3D dissonance surface over every B and C ratio.
   - **Heatmap**: the same triad space from above, with iso-contours.
 - **Ranked results**: the most consonant intervals and triads, linked to the plots.
-- **Hear everything**: click any point or result to play it, or drag on the curve or heatmap to glide the pitch. Sounds can be sustained or plucked, and played as an arpeggio.
+- **Hear everything**: click any point or result to play it, or drag on the curve or heatmap to glide the pitch. Sounds can be sustained or plucked, and played as an arpeggio. Typed notes accept decimals, fractions or cents (`1.5`, `3/2`, `702c`).
 - **Inspector**: cents, nearest 12-TET interval, nearest just ratio, dissonance and shared partials of the last sound, with its overtones shown on one axis.
 - **Fundamental**: type a frequency or pick a note on a piano keyboard.
 - **Export**: publication figures (PDF, SVG, PNG) and 24-bit WAV files.
-- **Live analysis**: compiled, multi-threaded Numba kernels recompute as you edit.
+- **Live analysis**: compiled, multi-threaded Numba kernels recompute everything as you edit.
 
 ### Controls
 
@@ -31,7 +31,6 @@ The main version is the **`dissonance`** package, launched with **`dissonance_st
 | Pan / zoom | Shift-drag / scroll wheel |
 | Rotate the surface | Drag on the Surface view |
 | Pick the fundamental on a piano | Click the note button beside FUNDAMENTAL Hz; ←/→ semitone, ↑/↓ octave |
-| Re-analyse and reset views | Ctrl+Enter |
 | Replay the last sound | Space |
 | Undo / redo a change to the shown voice | Ctrl+Z / Ctrl+Y |
 | Stop audio | Esc |
@@ -151,14 +150,14 @@ This is the core insight of Sethares' work: **scales and timbre are fundamentall
 
 | Preset | Partial ratios | Amplitudes | Notes |
 |--------|---------------|------------|-------|
-| Harmonic | 1, 2, 3, 4, 5, 6 | 1/n | Ideal sawtooth — produces the Western intervals |
-| Pan Flute (Odd Harmonics) | 1, 3, 5, 7, 9, 11 | 1/n | Odd partials as in Sethares' measured pan flute; clarinets are similar |
-| Glockenspiel (Ideal Bar) | 1, 2.758, 5.406, 8.936, 13.35, 18.645 | 0.88ⁿ | Free–free Euler–Bernoulli bar |
-| Bonang | 1, 1.52, 3.46, 3.92 | 0.88ⁿ | Sethares' generic Javanese bonang kettle |
-| Saron (Swastigitha) | 1, 2.76, 4.72, 5.92 | 0.88ⁿ | Sethares' generic saron for gamelan Swastigitha |
-| Saron (Kyai Kaduk Manis) | 1, 2.39, 2.78, 4.75, 5.08, 5.96 | 0.88ⁿ | Saron with split partial pairs near 2.7 and 4.8 |
+| Harmonic | 1, 2, 3, 4, 5, 6 | 1/√n | Harmonic tone — produces the Western intervals |
+| Pan Flute (Odd Harmonics) | 1, 3, 5, 7, 9, 11 | 1/√n | Odd partials as in Sethares' measured pan flute; clarinets are similar |
+| Glockenspiel (Ideal Bar) | 1, 2.758, 5.406, 8.936, 13.35, 18.645 | 1/√n | Free–free Euler–Bernoulli bar |
+| Bonang | 1, 1.52, 3.46, 3.92 | 1/√n | Sethares' generic Javanese bonang kettle |
+| Saron (Swastigitha) | 1, 2.76, 4.72, 5.92 | 1/√n | Sethares' generic saron for gamelan Swastigitha |
+| Saron (Kyai Kaduk Manis) | 1, 2.39, 2.78, 4.75, 5.08, 5.96 | 1/√n | Saron with split partial pairs near 2.7 and 4.8 |
 
-The 0.88ⁿ amplitudes are Sethares' generic roll-off, not measurements. Hover a preset in the app for its source. Voices B and C can also mirror another voice ("Same as A") or use any custom spectrum.
+Every preset uses a generic 1/√n roll-off (3 dB per octave, where n is the partial's frequency ratio), not measured amplitudes. Hover a preset in the app for its source. Voices B and C can also mirror another voice ("Same as A") or use any custom spectrum.
 
 ---
 
@@ -208,8 +207,6 @@ The first run compiles the Numba kernels and caches them in `dissonance/__pycach
 | FUNDAMENTAL Hz | 261.63 | Pitch of voice A (middle C) |
 | MAX RATIO | 2.3 | Upper end of the curve and of both triad axes |
 | 3D STEP | 0.005 | Grid spacing of the triad surface; smaller is finer but slower |
-
-With **Live** on, the analysis reruns automatically as you edit; **Analyse** (Ctrl+Enter) recomputes everything and resets the views.
 
 ---
 

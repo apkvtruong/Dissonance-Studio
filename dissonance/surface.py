@@ -105,6 +105,10 @@ if HAS_GL:
             self._grid.setSize(2.0, 2.0)
             self._grid.setSpacing(0.2, 0.2)
             self.addItem(self._grid)
+            # Back walls with a line per dissonance tick, so heights can be read off.
+            self._walls = gl.GLLinePlotItem(pos=self._wall_lines(), mode='lines', width=1.0,
+                                            antialias=True)
+            self.addItem(self._walls)
 
             self._surface = None
             self._dots = None
@@ -177,9 +181,11 @@ if HAS_GL:
             g = QColor(theme.BORDER)
             g.setAlpha(110)
             self._grid.setColor(g)
+            self._walls.setData(color=with_alpha(theme.BORDER, 0.35).getRgbF())
             self._cmap = theme_cmap()
             for t in self._text:
-                t.setData(color=QColor(theme.SUBTEXT))
+                t.setData(color=QColor(theme.TEXT if getattr(t, "is_title", False)
+                                       else theme.SUBTEXT))
             self._readout.setStyleSheet(
                 f"QLabel {{ background: {with_alpha(theme.SURFACE, 0.94).name(QColor.HexArgb)};"
                 f" border: 1px solid {theme.PANEL}; border-radius: 6px; padding: 5px 8px; }}")
@@ -265,26 +271,58 @@ if HAS_GL:
             t = float(t)
             self._show_z(self._morph_from + (self._morph_to - self._morph_from) * t)
 
+        Z_TICKS = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+        @classmethod
+        def _wall_lines(cls):
+            """Segments of the two back walls (x = -1 and y = -1) and their vertical edges."""
+            top = cls.Z_SCALE
+            seg = []
+            for z in cls.Z_TICKS[1:]:
+                z *= top
+                seg += [(-1, -1, z), (1, -1, z), (-1, -1, z), (-1, 1, z)]
+            for x, y in ((-1, -1), (1, -1), (-1, 1)):
+                seg += [(x, y, 0), (x, y, top)]
+            return np.array(seg, dtype=np.float32)
+
+        @staticmethod
+        def _ratio_ticks(lo, hi):
+            """Round ratios across [lo, hi], about five of them."""
+            raw = (hi - lo) / 5
+            step = next((s for s in (0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0) if s >= raw), 5.0)
+            first = math.ceil(lo / step - 1e-9) * step
+            return np.arange(first, hi + 1e-9, step)
+
         def _rebuild_labels(self, x, y):
             if not hasattr(gl, 'GLTextItem'):
                 return
-            font = QFont("Segoe UI", 8)
-            k = 0
-            for frac in (0.0, 0.5, 1.0):
-                vx = x[0] + (x[-1] - x[0]) * frac
-                vy = y[0] + (y[-1] - y[0]) * frac
-                for pos, text in (
-                    ((frac * 2 - 1, -1.12, 0.0), f"B {vx:.2f}"),
-                    ((-1.16, frac * 2 - 1, 0.0), f"C {vy:.2f}"),
-                ):
-                    pos = np.array(pos, dtype=np.float32)
-                    if k < len(self._text):
-                        self._text[k].setData(pos=pos, text=text)
-                    else:
-                        t = gl.GLTextItem(pos=pos, text=text, color=QColor(theme.SUBTEXT), font=font)
-                        self.addItem(t)
-                        self._text.append(t)
-                    k += 1
+            items = []          # (position, text, is_title)
+            # Floor ticks go on the front edges (the camera starts on the +x, +y side), so
+            # the surface never stands between them and the edge they label.
+            for v in self._ratio_ticks(x[0], x[-1]):
+                items.append(((float(to_unit([v], x)[0]), 1.1, 0.0), f"{v:g}", False))
+            for v in self._ratio_ticks(y[0], y[-1]):
+                items.append(((1.1, float(to_unit([v], y)[0]), 0.0), f"{v:g}", False))
+            for z in self.Z_TICKS[1:]:     # 0 is the floor, where the C axis starts
+                items.append(((1.06, -1.06, z * self.Z_SCALE), f"{z:g}", False))
+            items += [((-0.3, 1.34, 0.0), "Voice B Ratio (B / A)", True),
+                      ((1.6, 0.05, 0.0), "Voice C Ratio (C / A)", True),
+                      ((1.06, -1.06, self.Z_SCALE + 0.18), "Sensory Dissonance", True)]
+            tick_font, title_font = QFont("Segoe UI", 8), QFont("Segoe UI", 9)
+            for k, (pos, text, title) in enumerate(items):
+                pos = np.array(pos, dtype=np.float32)
+                color = QColor(theme.TEXT if title else theme.SUBTEXT)
+                font = title_font if title else tick_font
+                if k < len(self._text):
+                    self._text[k].setData(pos=pos, text=text, color=color, font=font)
+                    self._text[k].setVisible(True)
+                else:
+                    t = gl.GLTextItem(pos=pos, text=text, color=color, font=font)
+                    self.addItem(t)
+                    self._text.append(t)
+                self._text[k].is_title = title
+            for t in self._text[len(items):]:
+                t.setVisible(False)
 
         # ── markers ────────────────────────────────────────────────────────
 

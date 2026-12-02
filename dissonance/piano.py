@@ -579,14 +579,14 @@ class PianoPopup(Popover):
         head.addWidget(self.note_label, 0, Qt.AlignVCenter)
         info = QVBoxLayout()
         info.setSpacing(1)
-        cap = QLabel("FUNDAMENTAL  \u00b7  VOICE A")
-        cap.setObjectName("cardTitle")
+        self.caption = QLabel("FUNDAMENTAL  \u00b7  VOICE A")
+        self.caption.setObjectName("cardTitle")
         self.hz_label = QLabel()
         self.hz_label.setObjectName("pianoHz")
         self.sub_label = QLabel()
         self.sub_label.setObjectName("hint")
         self.sub_label.setTextFormat(Qt.RichText)
-        for label in (cap, self.hz_label, self.sub_label):
+        for label in (self.caption, self.hz_label, self.sub_label):
             info.addWidget(label)
         head.addLayout(info)
         head.addStretch(1)
@@ -643,7 +643,10 @@ class PianoPopup(Popover):
 
     # ── opening and closing ────────────────────────────────────────────────
 
-    def popup(self, anchor, freq):
+    def popup(self, anchor, freq, caption="FUNDAMENTAL  \u00b7  VOICE A",
+              play_tip="Play voice A at this fundamental  (Space)"):
+        self.caption.setText(caption)
+        self.btn_play.setToolTip(play_tip)
         self.setFrequency(freq, animate=False)
         n = int(np.clip(round(freq_to_midi(freq)), PIANO_LOW, PIANO_HIGH))
         self.keyboard.center_on(n, animate=False)

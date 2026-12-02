@@ -11,8 +11,8 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 import pyqtgraph as pg
 
-from .export import (FIG_CMAPS, FIG_FONTS, FIG_LABEL_MODES, FigureEditor, SCREEN_DPI,
-                     triad_figure_label, write_device)
+from .export import (FIG_CMAPS, FIG_FONTS, FIG_LABEL_MODES, FigureEditor,
+                     nice_ticks as _nice_ticks, SCREEN_DPI, triad_figure_label, write_device)
 from .plots import to_unit
 from .surface import gl, HAS_GL
 
@@ -22,25 +22,14 @@ if HAS_GL:
 
 
 SURFACE_DEFAULTS = dict(
-    title="", xlabel="Voice B ratio", ylabel="Voice C ratio",
-    zlabel="Sensory dissonance", cbar="Sensory dissonance (normalized)",
+    title="", xlabel="Voice B Ratio (B / A)", ylabel="Voice C Ratio (C / A)",
+    zlabel="Sensory Dissonance", cbar="Sensory Dissonance (Normalized)",
     font="Times New Roman", size=9.0, axis=0.8, cmap="viridis", shading=False,
     floor=True, zaxis=True, colorbar=True, markers=True, labels="None",
     zscale=1.1, azimuth=68.0, elevation=40.0, distance=4.2,
     width=6.0, height=4.5, dpi=600, fmt="pdf",
 )
 SURFACE_CAMERA_KEYS = ("azimuth", "elevation", "distance")
-
-
-def _nice_ticks(lo, hi, target=5):
-    span = max(hi - lo, 1e-12)
-    mag = 10 ** np.floor(np.log10(span / target))
-    for m in (1, 2, 2.5, 5, 10):
-        step = m * mag
-        if span / step <= target + 1:
-            break
-    start = np.ceil(lo / step - 1e-9) * step
-    return [round(v, 6) for v in np.arange(start, hi + step * 1e-6, step)]
 
 
 def _html_doc(html, font):
@@ -299,18 +288,25 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
         # Floor axes: draw each along whichever edge sits nearer the viewer.
         centre = P(0, 0, 0)
         used = {}
-        for along, values, axis_title in (("x", data["x_3d"], st["xlabel"]),
-                                          ("y", data["y_3d"], st["ylabel"])):
+        picks = {}
+        for along in ("x", "y"):
             edges = []
             for e in (-1.0, 1.0):
                 a = P(-1, e, 0) if along == "x" else P(e, -1, 0)
                 b = P(1, e, 0) if along == "x" else P(e, 1, 0)
                 if a is not None and b is not None:
                     edges.append(((a.y() + b.y()) / 2, e, a, b))
-            if not edges or centre is None:
+            if edges:
+                picks[along] = max(edges, key=lambda t: t[0])
+        for along, values, axis_title in (("x", data["x_3d"], st["xlabel"]),
+                                          ("y", data["y_3d"], st["ylabel"])):
+            if along not in picks or centre is None:
                 continue
-            _, e, a, b = max(edges, key=lambda t: t[0])
+            _, e, a, b = picks[along]
             used[along] = e
+            # Where the two floor axes meet, both ticks would cross; skip them there.
+            other = picks.get("y" if along == "x" else "x")
+            corner = other[1] if other is not None else None
             p.setPen(axis_pen)
             p.drawLine(a, b)
             mid = (a + b) / 2
@@ -318,6 +314,8 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
             extent = 0.0
             for v in _nice_ticks(float(values[0]), float(values[-1]), 5):
                 u = float(renderer.unit([v], values)[0])
+                if corner is not None and abs(u - corner) < 1e-6:
+                    continue
                 q = P(u, e, 0) if along == "x" else P(e, u, 0)
                 if q is None:
                     continue
@@ -451,6 +449,7 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
             grad.setColorAt(float(t), c)
         p.fillRect(bar, grad)
         p.setPen(axis_pen)
+        p.setFont(tick_font)
         p.drawRect(bar)
         widest = 0.0
         for v in _nice_ticks(lo, hi, 5):

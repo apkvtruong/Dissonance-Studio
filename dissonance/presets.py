@@ -10,42 +10,51 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QStandardPaths, Signal
 
 
+def _root_rolloff(freqs):
+    """Amplitude 1/sqrt(ratio): 3 dB less per octave, the default for every preset."""
+    return [1 / math.sqrt(f) for f in freqs]
+
+
+_BAR = [1, 2.758, 5.406, 8.936, 13.35, 18.645]
+_BONANG = [1, 1.52, 3.46, 3.92]
+_SARON_S = [1, 2.76, 4.72, 5.92]
+_SARON_K = [1, 2.39, 2.78, 4.75, 5.08, 5.96]
+
 PRESETS = [
-    ("Harmonic", [1, 2, 3, 4, 5, 6], [1, 1 / 2, 1 / 3, 1 / 4, 1 / 5, 1 / 6]),
-    ("Pan Flute (Odd Harmonics)", [1, 3, 5, 7, 9, 11],
-     [1, 1 / 3, 1 / 5, 1 / 7, 1 / 9, 1 / 11]),
-    ("Glockenspiel (Ideal Bar)", [1, 2.758, 5.406, 8.936, 13.35, 18.645],
-     [0.88 ** i for i in range(6)]),
-    ("Bonang", [1, 1.52, 3.46, 3.92], [0.88 ** i for i in range(4)]),
-    ("Saron (Swastigitha)", [1, 2.76, 4.72, 5.92], [0.88 ** i for i in range(4)]),
-    ("Saron (Kyai Kaduk Manis)", [1, 2.39, 2.78, 4.75, 5.08, 5.96],
-     [0.88 ** i for i in range(6)]),
+    ("Harmonic", [1, 2, 3, 4, 5, 6], _root_rolloff([1, 2, 3, 4, 5, 6])),
+    ("Pan Flute (Odd Harmonics)", [1, 3, 5, 7, 9, 11], _root_rolloff([1, 3, 5, 7, 9, 11])),
+    ("Glockenspiel (Ideal Bar)", _BAR, _root_rolloff(_BAR)),
+    ("Bonang", _BONANG, _root_rolloff(_BONANG)),
+    ("Saron (Swastigitha)", _SARON_S, _root_rolloff(_SARON_S)),
+    ("Saron (Kyai Kaduk Manis)", _SARON_K, _root_rolloff(_SARON_K)),
 ]
+
+_AMPS = ("Amplitudes are a generic 1/\u221an roll-off (n = frequency ratio, 3 dB/octave), "
+         "not measured.")
 
 PRESET_NOTES = {
     "Harmonic":
-        "Harmonic partials 1\u20136 at 1/n: an ideal sawtooth, not a measured instrument.",
+        "Harmonic partials 1\u20136. " + _AMPS,
     "Pan Flute (Odd Harmonics)":
         "Odd partials 1\u201311, as in Sethares' measured pan flute (TTSS Fig. 6.8); "
-        "clarinets are similar. Amplitudes are 1/n (an ideal square wave), not measured.",
+        "clarinets are similar. " + _AMPS,
     "Glockenspiel (Ideal Bar)":
         "Free\u2013free Euler\u2013Bernoulli bar (mode ratios exact to <0.06%), "
         "like a glockenspiel bar. Real xylophone and marimba bars are undercut to retune "
-        "these. Amplitudes are Sethares' generic 0.88\u207f roll-off.",
+        "these. " + _AMPS,
     "Bonang":
         "Sethares' generic Javanese bonang kettle (TTSS \u00a710.3.3). Gamelans are "
-        "individually tuned, so no spectrum is canonical. Amplitudes are a generic "
-        "0.88\u207f roll-off, not measured; Sethares uses equal amplitudes (\u00a710.5.1).",
+        "individually tuned, so no spectrum is canonical. " + _AMPS + " Sethares uses "
+        "equal amplitudes (\u00a710.5.1).",
     "Saron (Swastigitha)":
         "Sethares' generic saron key for gamelan Swastigitha, the median of its consistent "
         "partials (TTSS \u00a710.3.1). Near an ideal bar but with lower upper partials; he "
         "pairs it with a harmonic tone to explain that gamelan's pelog (Fig. 10.11). "
-        "Amplitudes are a generic 0.88\u207f roll-off, not measured.",
+        + _AMPS,
     "Saron (Kyai Kaduk Manis)":
         "Sethares' generic saron for gamelan Kyai Kaduk Manis (1997), where the partials "
         "near 2.7 and 4.8 split into close pairs, apparently by design (TTSS \u00a710.3.1). "
-        "Explains that gamelan's pelog with a harmonic tone (Fig. 10.12). "
-        "Amplitudes are a generic 0.88\u207f roll-off, not measured.",
+        "Explains that gamelan's pelog with a harmonic tone (Fig. 10.12). " + _AMPS,
 }
 
 

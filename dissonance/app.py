@@ -13,7 +13,8 @@ from .main_window import MainWindow
 from .theme import apply_app_theme, DARK_PALETTE, qta
 
 
-def main():
+def main(chord_lists=False):
+    """Start the app; *chord_lists* adds the Chords tab (testing build)."""
     # Windows rounds the default 5 ms GIL hand-off up to its ~15 ms timer tick, which starves
     # the compute worker and the audio callback whenever the GUI is busy in Python.
     sys.setswitchinterval(0.0005)
@@ -35,6 +36,6 @@ def main():
     if qta is not None:
         app.setWindowIcon(qta.icon("ph.waves", color=QColor(DARK_PALETTE["BLUE"])))
 
-    window = MainWindow()
+    window = MainWindow(chord_lists=chord_lists)
     window.showMaximized()
     sys.exit(app.exec())

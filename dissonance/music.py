@@ -37,6 +37,38 @@ def ratio_to_cents(ratio):
     return 1200 * np.log2(ratio)
 
 
+RATIO_HELP = "a ratio like 1.5, 3/2 or 702c (cents)"
+
+
+def parse_ratio(text):
+    """A frequency ratio from '1.5', '3/2' or cents ('702c', '702¢', '702 cents').
+
+    Raises ValueError unless the result is a finite ratio above 0.
+    """
+    t = text.strip().lower().replace("\u00a2", "c")
+    try:
+        for unit in ("cents", "cent", "c"):
+            if t.endswith(unit):
+                ratio = 2.0 ** (float(t[:-len(unit)]) / 1200.0)
+                break
+        else:
+            if "/" in t:
+                num, den = t.split("/")
+                ratio = float(num) / float(den)
+            else:
+                ratio = float(t)
+    except (ZeroDivisionError, OverflowError):
+        ratio = math.nan
+    if not (math.isfinite(ratio) and ratio > 0):
+        raise ValueError(f"{text!r} is not a positive ratio")
+    return ratio
+
+
+def parse_ratios(text):
+    """Comma-separated ratios in any parse_ratio form."""
+    return [parse_ratio(part) for part in text.split(",")]
+
+
 NOTE_NAMES = ("C", "C\u266f", "D", "D\u266f", "E", "F", "F\u266f", "G", "G\u266f", "A",
               "A\u266f", "B")
 A4_HZ = 440.0

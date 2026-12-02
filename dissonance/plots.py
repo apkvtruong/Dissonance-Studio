@@ -168,8 +168,8 @@ class CurveView(pg.PlotWidget):
         self.setBackground(theme.MANTLE)
         self.showGrid(x=True, y=True, alpha=theme.GRID_ALPHA)
         pi = self.getPlotItem()
-        pi.setLabel('bottom', 'Frequency ratio  B / A', color=theme.SUBTEXT, size='10pt')
-        pi.setLabel('left', 'Sensory dissonance (normalised)', color=theme.SUBTEXT, size='10pt')
+        pi.setLabel('bottom', 'Frequency Ratio', color=theme.SUBTEXT, size='10pt')
+        pi.setLabel('left', 'Sensory Dissonance (Normalized)', color=theme.SUBTEXT, size='10pt')
         for axis in ('bottom', 'left'):
             ax = pi.getAxis(axis)
             ax.setPen(pg.mkPen(theme.BORDER))
@@ -530,9 +530,6 @@ class HeatmapView(pg.PlotWidget):
         self.img.setColorMap(self.cmap)
         pi.addItem(self.img)
 
-        self.bar = _dissonance_colorbar(colorMap=self.cmap)
-        self.bar.setImageItem(self.img, insert_in=pi)
-
         self._iso = []
         # Overlay stays white in both themes: minima sit in the dark end of the
         # colour map, so white reads better than the theme's text colour.
@@ -581,15 +578,14 @@ class HeatmapView(pg.PlotWidget):
     def apply_palette(self):
         self.setBackground(theme.MANTLE)
         pi = self.getPlotItem()
-        pi.setLabel('bottom', 'Voice B ratio  (B / A)', color=theme.SUBTEXT, size='10pt')
-        pi.setLabel('left', 'Voice C ratio  (C / A)', color=theme.SUBTEXT, size='10pt')
+        pi.setLabel('bottom', 'Voice B Ratio  (B / A)', color=theme.SUBTEXT, size='10pt')
+        pi.setLabel('left', 'Voice C Ratio  (C / A)', color=theme.SUBTEXT, size='10pt')
         for axis in ('bottom', 'left'):
             ax = pi.getAxis(axis)
             ax.setPen(pg.mkPen(theme.BORDER))
             ax.setTextPen(pg.mkPen(theme.SUBTEXT))
         self.cmap = theme_cmap()
         self.img.setColorMap(self.cmap)
-        _style_colorbar(self.bar, self.cmap)
         self._dots.setBrush(pg.mkBrush(theme.YELLOW))
         cross = pg.mkPen(255, 255, 255, 90, width=1, style=Qt.DashLine)
         self._hline.setPen(cross)
@@ -608,7 +604,6 @@ class HeatmapView(pg.PlotWidget):
         self.img.setRect(QRectF(x[0], y[0], x[-1] - x[0], y[-1] - y[0]))
         lo, hi = float(z.min()), float(z.max())
         self.img.setLevels((lo, hi))
-        self.bar.setLevels((lo, hi))
 
         pi = self.getPlotItem()
         n = len(tri_x)
@@ -813,7 +808,7 @@ class HeatmapView(pg.PlotWidget):
 
 
 class ColorBarStrip(pg.GraphicsLayoutWidget):
-    """Stand-alone dissonance colour bar styled like the heatmap's."""
+    """Stand-alone dissonance colour bar, beside the surface and the heatmap alike."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -832,7 +827,7 @@ class ColorBarStrip(pg.GraphicsLayoutWidget):
 
 
 def _dissonance_colorbar(**kwargs):
-    bar = pg.ColorBarItem(interactive=False, label='Sensory dissonance', width=12, **kwargs)
+    bar = pg.ColorBarItem(interactive=False, label='Sensory Dissonance (Normalized)', width=12, **kwargs)
     # Let the end tick labels draw into the margin instead of being hidden.
     bar.axis.setStyle(hideOverlappingLabels=False)
     return bar
@@ -843,7 +838,7 @@ def _style_colorbar(bar, cmap):
     bar.axis.setTextPen(pg.mkPen(theme.SUBTEXT))
     # ColorBarItem puts its tick values on one axis and the caption on the
     # opposite one, so the caption has to be recoloured separately.
-    bar.getAxis('left').setLabel('Sensory dissonance', color=theme.SUBTEXT)
+    bar.getAxis('left').setLabel('Sensory Dissonance (Normalized)', color=theme.SUBTEXT)
     bar.setColorMap(cmap)
 
 

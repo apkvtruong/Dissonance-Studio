@@ -8,8 +8,8 @@ import numpy as np
 
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QSizePolicy,
+                               QVBoxLayout, QWidget)
 
 from . import theme
 from .presets import format_partials, parse_spectrum, PRESET_NOTES, PRESETS, PresetStore
@@ -118,7 +118,8 @@ class SpectrumEditor(QWidget):
         self._from = None
         self._hot = Tween(self, 0.0, 130, self.update)
         self.setMouseTracking(True)
-        self.setFixedHeight(118)
+        self.setMinimumHeight(118)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self.setToolTip("Drag a partial to retune or re-weight it\n"
                         "Shift: amplitude only  \u00b7  Ctrl: snap to a whole harmonic\n"
                         "Double-click to add a partial  \u00b7  right-click one to remove it")
@@ -355,11 +356,15 @@ class SpectrumCard(QWidget):
     HISTORY = 100
     # Label, tooltip and amplitude rule (partial ratio f, rank by frequency k = 0, 1, ...).
     FILLS = (
-        ("1/n", "Amplitude 1/n for the partial at n\u00d7 \u2014 a sawtooth-like roll-off",
+        # n is a partial's frequency ratio; i is its place in pitch order (0 for the lowest).
+        ("1/n", "Amplitude 1/n, where n is the partial's frequency ratio "
+                "(a partial at 2.5\u00d7 gets 0.4) \u2014 a sawtooth-like roll-off",
          lambda f, k: 1.0 / f),
-        ("1/n\u00b2", "Amplitude 1/n\u00b2 \u2014 a soft, triangle-like roll-off",
-         lambda f, k: 1.0 / (f * f)),
-        ("0.88\u207f", "Sethares' generic roll-off: 0.88 to the power of the partial's rank",
+        ("1/\u221an", "Amplitude 1/\u221an, where n is the partial's frequency ratio "
+                      "\u2014 a gentle 3 dB/octave roll-off",
+         lambda f, k: 1.0 / math.sqrt(f)),
+        ("0.88\u2071", "Amplitude 0.88\u2071, where i counts the partials from the lowest "
+                      "(i = 0, 1, 2, \u2026), whatever their frequencies",
          lambda f, k: 0.88 ** k),
         ("Equal", "Every partial at full amplitude", lambda f, k: 1.0),
     )
@@ -395,7 +400,7 @@ class SpectrumCard(QWidget):
         lay.addLayout(top)
 
         self.editor = SpectrumEditor(self.color)
-        lay.addWidget(self.editor)
+        lay.addWidget(self.editor, 1)
 
         tools = QHBoxLayout()
         tools.setSpacing(4)
@@ -424,7 +429,6 @@ class SpectrumCard(QWidget):
         self.error.setWordWrap(True)
         self.error.hide()
         lay.addWidget(self.error)
-        lay.addStretch(1)
 
         self._typing = QTimer(self)
         self._typing.setSingleShot(True)

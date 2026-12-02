@@ -311,6 +311,14 @@ def _triad_arrays(spectra, ref_freq):
     return base, loud, owner
 
 
+def interval_value(spec_a, spec_b, ref_freq, ratio, stop):
+    """Dissonance of A with B at *ratio*, on the 0-1 scale of the curve compute_curve
+    would draw up to *stop* for these voices (the value the curve and lists show)."""
+    peak = float(_curve_raw(spec_a, spec_b, ref_freq, np.arange(0.9, stop, STEP_2D)).max())
+    raw = float(_curve_raw(spec_a, spec_b, ref_freq, np.array([float(ratio)]))[0])
+    return raw / peak if peak > 0 else 0.0
+
+
 def _triad_cost(spec_a, spec_b, spec_c, ref_freq):
     """Exact, unnormalised dissonance of A : rB : sC as a function of (ln r, ln s)."""
     base, loud, owner = _triad_arrays((spec_a, spec_b, spec_c), ref_freq)
@@ -321,6 +329,30 @@ def _triad_cost(spec_a, spec_b, spec_c, ref_freq):
         f = base * np.array([1.0, np.exp(u), np.exp(v)])[owner]
         return float(dissonance_pair_vectorized(f[i], f[j], li, lj).sum())
     return cost
+
+
+def triad_evaluator(spectra, ref_freq, ratios_x, ratios_y, z_data):
+    """Exact dissonance of A : rb B : rc C as a function, on the same 0-1 scale as *z_data*.
+
+    Reading *z_data* at the nearest grid cell overstates the dissonance near narrow
+    minima, so it wouldn't agree with the refined values from find_minima_3d.
+    """
+    if HAS_NUMBA:
+        base, loud, owner = _triad_arrays(spectra, ref_freq)
+
+        def raw(u, v):
+            return _nb_triad_cost(base, loud, owner, u, v)
+    else:
+        raw = _triad_cost(*spectra, ref_freq)
+    peak = np.unravel_index(np.argmax(z_data), z_data.shape)
+    top = float(z_data[peak])
+    norm = raw(np.log(ratios_x[peak[0]]), np.log(ratios_y[peak[1]])) / top if top > 0 else 0.0
+    if not norm > 0:
+        norm = 1.0
+
+    def evaluate(rb, rc):
+        return float(raw(np.log(rb), np.log(rc)) / norm)
+    return evaluate
 
 
 def _descend(cost, u, v, h, lo, hi, tol=1e-6):
