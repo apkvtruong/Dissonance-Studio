@@ -10,40 +10,28 @@ The main version is the **`dissonance`** package, launched with **`dissonance_st
 
 ## Features
 
-- **Three voices (A, B, C)**, each with its own spectrum: pick a preset, mirror another voice, edit the partials by dragging or typing, or save your own presets.
-- **Overtone Extraction**: open an audio file, choose the part to analyse on its waveform, and pick peaks from its spectrum; they become the voice's partials (ratios to a reference peak, amplitudes relative to the loudest), optionally with the reference as the fundamental. Reads WAV (8/16/24/32-bit PCM and 32/64-bit float); MP3, FLAC, Ogg and M4A use Qt Multimedia's decoder when it is available. The `samples` folder has three test recordings (a harmonic tone and two Javanese saron keys).
-- **Three linked views**
-  - **Curve**: dissonance of A with B swept across the ratio range, with consonant minima labelled.
+- **Dissonance Analysis**
+  - **Curve**: Dissonance of A with B, with consonant minima labelled.
   - **Surface**: 3D dissonance surface over every B and C ratio.
-  - **Heatmap**: the same triad space from above, with iso-contours.
-- **Ranked results**: the most consonant intervals and triads, linked to the plots.
-- **Hear everything**: click any point or result to play it, or drag on the curve or heatmap to glide the pitch. Sounds can be plucked (the default) or sustained, and played as an arpeggio. Typed notes accept decimals, fractions or cents (`1.5`, `3/2`, `702c`); ratios are shown to at most three decimal places, while sound and analysis use the exact value.
-- **Sweeps**: move one partial's amplitude or pitch, or the fundamental (in Hz or as a note such as `C4`, typed or picked on a piano beside each endpoint), between two values at a set rate and watch, and hear, every view follow. Scrub through it, or keep one scale for the whole sweep so overall changes show.
-- **Inspector**: cents, nearest 12-TET interval, nearest just ratio, dissonance and shared partials of the last sound, with its overtones shown on one axis.
-- **Fundamental**: type a frequency or pick a note on a piano keyboard.
-- **Pinned reference**: pin the current curve and surface, change the timbre or fundamental, and compare. The pinned curve stays as a faint dashed line and the pinned surface as a faint wireframe over the live analysis. While pinned, the live analysis is always divided by the reference's peak (it overrides a sweep's shared scale), so values above 1 are stronger than the reference. Figures use that scale too; they don't draw the overlay.
-- **Scale overlay** (curve): 12-TET, n-TET, 5-limit just intonation, or your own saved ratios. 12-TET and just modes have a major-only overlay option. Scale toggles the overlay and keyboard playing together; its arrow opens the scale choices. Ctrl-click the curve to add or remove a degree. The figure editor has independent scale controls, including separate switches for lines and names.
-- **Play scales**: playing is active whenever Scale is on, using the selected voice and Pluck/Sustain style with polyphonic notes. In 12-TET and just modes, `A S D F G H J K` are piano white keys and `W E T Y U` are black keys. Major-only filters the overlay, not the playable notes. n-TET/custom modes use successive degrees (`ASDFGHJKL`, then `QWERTYUIOP`). **MIDI** plays the fundamental on the key nearest FUNDAMENTAL Hz (exact frequency kept); up to 7 notes per octave go on that key's major-scale keys (D fundamental, three notes: D, E, F♯; G–C♯ silent), 8–12 notes on consecutive black and white keys, repeating every octave. Octave duplicates such as 2/1 don't count as extra notes. Custom/saved notes entered below 1/1 are placed from the back instead, nearest first on the keys just under the fundamental: with a C fundamental, 15/16 plays on the B below C (repeating as 15/8 on the next B), not as 15/8 on D, and the next lower note on A (A♯ with 8–12 notes); keys between the upper and lower notes stay silent. **Octave repetition** (MIDI keyboard settings, on by default, saved) can be switched off so each pitch gets the next key once (custom/saved scales exactly as entered, built-in scales one octave); it switches off by itself when a scale has a 13th distinct note, after which notes continue into the next octave. Computer A is always the fundamental, even if a custom scale omits 1/1. On the computer keyboard, custom and saved scales play only the entered degrees, exactly and in order, without octave folding or repetition; keys beyond the last degree stay silent (Scala export still folds into a repeating 2/1 octave). Green markers light a sounding note's overlay degree instead of its own pitch when the overlay has that note in any octave, so notes (including octave repeats) played above or below the degree show as one line on it, not a second line at the played octave; the guide from 1/1 up to (not including) 2/1 is used when there is one, else the entered guide nearest that octave. A note the overlay has in no octave lights a marker at its own pitch. `Z`/`X` lower or raise the computer keyboard's pitch by one octave. Sounding notes appear as green lines without value labels that fade smoothly once the note is no longer audible, as the top-right level meter drains (a Pluck's line goes with its decay rather than lasting through its near-silent tail); the scale overlay preserves the graph's vertical range. The top-right **Settings gear** opens a separate resizable window with visual PC/piano remapping, complete note values (cents for TET, ratios for just), saved assignments, MIDI Learn and device connection; a MIDI input detected at startup or while the app is open is offered at the bottom right with **Connect** (**Switch** if another input is connected).
-  Per-key Pitch assignments offer octave shifts from −4 to +4 relative to the fundamental; existing assignments outside that range are preserved.
-- **Export**: publication figures (PDF, SVG, PNG), sweep animations (GIF, MP4) and 24-bit WAV files. The figure editor has its own sweep settings, so animations can be set up and saved with the sweep bar closed, without changing the app's voices or fundamental.
-- **Live analysis**: compiled, multi-threaded Numba kernels recompute everything as you edit.
+  - **Heatmap**: The dissonance surface from above, with iso-contours.
+- **Three voices (A, B, C)**, each with its own spectrum: pick a preset, mirror another voice, edit the partials by dragging or typing, or save your own presets.
+- **Overtone Extraction**: open an audio file, choose the part to analyse on its waveform, and pick peaks from its spectrum. The `samples` folder has three test recordings (a harmonic tone and two Javanese saron keys).
+- **Sweeps**: Animate the change between two values of amplitude, pitch, or fundamental frequency.
+- **Pinned reference**: pin the current curve and surface, change the timbre or fundamental, and compare.
+- **Scale overlay**: Overlay 12-TET, n-TET, 5-limit just intonation, or your own saved scales over a dissonance curve to compare scale degrees.
+- **Play scales**: Use computer keys or a MIDI keyboard to play overlayed scales.
+- **Export**: Export figures (PDF, SVG, PNG), animations (GIF, MP4), and 24-bit WAV files.
 
 ### Controls
 
 | Action | Input |
 |--------|-------|
-| Hear a point | Click a plot or a result |
+| Play Audio | Click a plot or interval |
 | Glide | Press and drag on the curve or heatmap |
-| Pan / zoom | Shift-drag / scroll wheel |
-| Rotate the surface | Drag on the Surface view |
-| Pick the fundamental on a piano | Click the note button beside FUNDAMENTAL Hz; ←/→ semitone, ↑/↓ octave |
-| Take a voice's partials from a recording | Microphone button beside the voice's preset menu opens **Overtone Extraction**; drag the range on the waveform, click peaks to select them, right-click a peak to make it the reference, then **Apply** |
-| Compare against a reference | **Pin** above the plot; it becomes **Unpin** while pinned (to replace a reference, unpin and pin again) |
-| Sweep a partial or the fundamental over time | **Sweep** beside the **A/B/C** voice selector: choose the partial (or **Fundamental**) and its range, then ▶; drag the timeline (under the plot) to scrub |
-| Play a preset or custom scale | Turn **Scale** on; the top-right **Settings gear** opens keyboard maps and MIDI connection in a separate window |
-| Set the fundamental from MIDI | Connect a MIDI input in **Settings**, turn **Scale** off, and press a key to set **FUNDAMENTAL Hz** to its standard 12-TET pitch and hear voice A |
+| Pan | Shift-drag |
+| Zoom | Scroll wheel |
 | Replay the last sound | Space |
-| Undo / redo a change to the shown voice | Ctrl+Z / Ctrl+Y |
+| Undo / redo | Ctrl+Z / Ctrl+Y |
 | Stop audio | Esc |
 
 ---
@@ -137,26 +125,6 @@ $r$ and $s$ both run from 1 to MAX RATIO in steps of **3D STEP** (0.005 by defau
 
 ---
 
-## What the Results Show
-
-For a **harmonic spectrum** (partials at 1×, 2×, 3×, 4×, 5×, 6× the fundamental), the dissonance curve minima land on the familiar just intonation intervals:
-
-| Ratio | Interval | Cents |
-|-------|----------|-------|
-| 1:1 | Unison | 0 |
-| 6:5 | Minor third | 316 |
-| 5:4 | Major third | 386 |
-| 4:3 | Perfect fourth | 498 |
-| 3:2 | Perfect fifth | 702 |
-| 5:3 | Major sixth | 884 |
-| 2:1 | Octave | 1200 |
-
-Other spectra produce different intervals. With only odd harmonics (pan flute, clarinet-like), minima appear at ratios such as 1.400 (7:5) and 1.800 (9:5) that a harmonic tone doesn't favour. An ideal glockenspiel bar (partials at 1, 2.758, 5.406, 8.936, …) gives minima at 1.272, 1.396, 1.654 and 1.790—none of them a Western interval, and its curve has no minimum at the octave at all.
-
-This is the core insight of Sethares' work: **scales and timbre are fundamentally linked**.
-
----
-
 ## Spectrum Presets
 
 | Preset | Partial ratios | Amplitudes | Notes |
@@ -166,9 +134,9 @@ This is the core insight of Sethares' work: **scales and timbre are fundamentall
 | Glockenspiel (Ideal Bar) | 1, 2.758, 5.406, 8.936, 13.35, 18.645 | 1/√n | Free–free Euler–Bernoulli bar |
 | Bonang | 1, 1.52, 3.46, 3.92 | 1/√n | Sethares' generic Javanese bonang kettle |
 | Saron (Swastigitha) | 1, 2.76, 4.72, 5.92 | 1/√n | Sethares' generic saron for gamelan Swastigitha |
-| Saron (Kyai Kaduk Manis) | 1, 2.39, 2.78, 4.75, 5.08, 5.96 | 1/√n | Saron with split partial pairs near 2.7 and 4.8 |
+| Saron (Kyai Kaduk Manis) | 1, 2.39, 2.78, 4.75, 5.08, 5.96 | 1/√n | Sethares' generic saron for gamelan Kyai Kaduk Manis |
 
-Every preset uses a generic 1/√n roll-off (3 dB per octave, where n is the partial's frequency ratio), not measured amplitudes. For the source spectra, see Sethares' *Tuning, Timbre, Spectrum, Scale*, Fig. 6.8 (pan flute), section 10.3.1 (saron), and section 10.3.3 (bonang). Voices B and C can also mirror another voice ("Same as A") or use any custom spectrum.
+Every preset uses a generic 1/√n roll-off (3 dB per octave, where n is the partial's frequency ratio), not measured amplitudes. For the source spectra, see Sethares' *Tuning, Timbre, Spectrum, Scale*, Fig. 6.8 (pan flute), section 10.3.1 (saron), and section 10.3.3 (bonang).
 
 ---
 
