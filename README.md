@@ -167,7 +167,9 @@ python dissonance_studio.py
 
 The first run compiles the Numba kernels and caches them in `dissonance/__pycache__`; later runs start in about a second. Without Numba the app falls back to plain NumPy, which is much slower. `python -m dissonance` also starts the app.
 
-### Code layout
+---
+
+## Code layout
 
 | Module | Contents |
 |--------|----------|
