@@ -138,6 +138,16 @@ Every preset uses a generic 1/√n roll-off (3 dB per octave, where n is the par
 
 ---
 
+## Default Analysis settings
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| FUNDAMENTAL Hz | 261.63 | Pitch of voice A (middle C) |
+| MAX RATIO | 2.3 | Upper end of the curve and of both triad axes |
+| 3D STEP | 0.005 | Grid spacing of the triad surface; smaller is finer but slower |
+
+---
+
 ## Running Dissonance Studio
 
 ### Windows app (no Python needed)
@@ -179,14 +189,6 @@ The first run compiles the Numba kernels and caches them in `dissonance/__pycach
 | `sweep.py`, `sweep_panel.py` | Sweeps: frame analysis, real-time playback, the sweep bar and its settings |
 | `export.py`, `surface_export.py`, `animation.py` | Publication figure export; GIF and MP4 animations |
 | `main_window.py`, `app.py` | The main window and application entry point |
-
-### Analysis settings
-
-| Setting | Default | Meaning |
-|---------|---------|---------|
-| FUNDAMENTAL Hz | 261.63 | Pitch of voice A (middle C) |
-| MAX RATIO | 2.3 | Upper end of the curve and of both triad axes |
-| 3D STEP | 0.005 | Grid spacing of the triad surface; smaller is finer but slower |
 
 ---
 
