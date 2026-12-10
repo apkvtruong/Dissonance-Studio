@@ -10,11 +10,10 @@ The main version is the **`dissonance`** package, launched with **`dissonance_st
 
 ## Features
 
-- **Dissonance Analysis**
+- **Dissonance Analysis**: Compare three voices, each with its own spectrum. Use presets or customize your own spectrum to analyze dissonance in three different ways.
   - **Curve**: Dissonance of A with B, with consonant minima labelled.
   - **Surface**: 3D dissonance surface over every B and C ratio.
   - **Heatmap**: The dissonance surface from above, with iso-contours.
-- **Three voices (A, B, C)**, each with its own spectrum: pick a preset, mirror another voice, edit the partials by dragging or typing, or save your own presets.
 - **Overtone Extraction**: open an audio file, choose the part to analyse on its waveform, and pick peaks from its spectrum. The `samples` folder has three test recordings (a harmonic tone and two Javanese saron keys).
 - **Sweeps**: Animate the change between two values of amplitude, pitch, or fundamental frequency.
 - **Pinned reference**: pin the current curve and surface, change the timbre or fundamental, and compare.
