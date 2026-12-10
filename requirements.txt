@@ -1,8 +1,10 @@
 numpy
-matplotlib
+matplotlib  # only for the legacy dissonance_calculation.py and dissonance_prototype.py
 sounddevice
 PySide6
 pyqtgraph
 PyOpenGL
 numba
 qtawesome
+Pillow
+mido

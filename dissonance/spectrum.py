@@ -8,87 +8,28 @@ import numpy as np
 
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QSizePolicy,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout,
+                               QWidget)
 
 from . import theme
-from .presets import format_partials, parse_spectrum, PRESET_NOTES, PRESETS, PresetStore
+from .music import format_ratio
+from .presets import format_partials, parse_spectrum, PRESETS, PresetStore
 from .theme import mono_font, VOICE_COLORS, with_alpha
-from .widgets import Button, Field, Popover, PresetCombo, rounded, Tween
+from .widgets import Button, Field, PresetCombo, rounded, StoreNamePopover, Tween
 
 
-class PresetPopover(Popover):
+class PresetPopover(StoreNamePopover):
     """Names the current spectrum and saves it as a preset."""
 
-    saveRequested = Signal(str)
+    MISSING = "No preset store"
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.store = None
-        s = self.SHADOW
-        col = QVBoxLayout(self)
-        col.setContentsMargins(s + 16, s + 13, s + 16, s + 14)
-        col.setSpacing(9)
-        self.title = QLabel()
-        self.title.setObjectName("cardTitle")
-        col.addWidget(self.title)
-        self.name = QLineEdit()
-        self.name.setPlaceholderText("Preset name")
-        self.name.setMaxLength(PresetStore.MAX_NAME + 10)
-        self.name.setFixedWidth(300)
-        self.name.textChanged.connect(self._validate)
-        col.addWidget(self.name)
-        self.note = QLabel()
-        self.note.setObjectName("hint")
-        self.note.setTextFormat(Qt.RichText)
-        col.addWidget(self.note)
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        row.addStretch(1)
-        cancel = Button("Cancel", kind="ghost", height=30)
-        cancel.clicked.connect(self.dismiss)
-        row.addWidget(cancel)
-        self.btn_save = Button("Save", "ph.floppy-disk", kind="primary", height=30)
-        self.btn_save.clicked.connect(self._save)
-        row.addWidget(self.btn_save)
-        col.addLayout(row)
+        super().__init__("Preset name", PresetStore.MAX_NAME, parent)
 
     def popup(self, anchor, store, letter, current=None, suggestion=""):
         """*current* is the user preset now selected in the voice, if any."""
         self.store = store
-        self.title.setText(f"SAVE PRESET  \u00b7  VOICE {letter}")
-        self.name.setText(current or suggestion)
-        self._validate()
-        super().popup(anchor)
-        self.name.setFocus()
-        self.name.selectAll()
-
-    def _validate(self):
-        if self.store is None:
-            return False
-        name = self.name.text().strip()
-        err = self.store.validate_name(name)
-        if err and name:
-            self.note.setText(f"<span style='color:{theme.RED}'>{err}</span>")
-        elif name in self.store.names():
-            self.note.setText(f"<span style='color:{theme.YELLOW}'>Replaces your saved "
-                              f"\u201c{name}\u201d</span>")
-        else:
-            self.note.setText("Saved presets appear in every voice's menu")
-        self.btn_save.setText("Replace" if name in self.store.names() else "Save")
-        self.btn_save.setEnabled(err is None)
-        return err is None
-
-    def _save(self):
-        if self._validate():
-            self.saveRequested.emit(self.name.text().strip())
-            self.dismiss()
-
-    def keyPressEvent(self, ev):
-        if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self._save()
-            return
-        super().keyPressEvent(ev)
+        super().popup(anchor, f"Save preset  \u00b7  voice {letter}", current or suggestion)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -113,6 +54,8 @@ class SpectrumEditor(QWidget):
         self.linked_to = None
         self._hover = -1
         self._drag = None
+        self._focus = None          # partial a sweep is moving
+        self._hold = None           # axis ranges held while it does
         self._grow = Tween(self, 1.0, 340, self.update)
         self._morph = Tween(self, 1.0, 300, self.update)
         self._from = None
@@ -121,7 +64,8 @@ class SpectrumEditor(QWidget):
         self.setMinimumHeight(118)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self.setToolTip("Drag a partial to retune or re-weight it\n"
-                        "Shift: amplitude only  \u00b7  Ctrl: snap to a whole harmonic\n"
+                        "Shift: amplitude only  \u00b7  Alt: pitch only  \u00b7  "
+                        "Ctrl: snap to a whole harmonic\n"
                         "Double-click to add a partial  \u00b7  right-click one to remove it")
 
     def setSpectrum(self, freqs, amps, valid=True, animate=False, morph=False):
@@ -146,6 +90,13 @@ class SpectrumEditor(QWidget):
             self._grow.to(1.0)
         self.update()
 
+    def setFocusPartial(self, index, reach=None):
+        """Mark partial *index* as swept (None clears it); *reach* = (highest frequency
+        ratio, highest amplitude) the sweep will take it to, so the axes hold still."""
+        self._focus = index
+        self._hold = self._fit(reach) if index is not None and reach is not None else None
+        self.update()
+
     def _shown(self):
         """Partials as currently drawn, part-way through a morph."""
         m = self._morph.value
@@ -158,8 +109,16 @@ class SpectrumEditor(QWidget):
     def _ranges(self):
         if self._drag is not None:
             return self._drag["xmax"], self._drag["ymax"]
+        if self._hold is not None:
+            return self._hold
+        return self._fit()
+
+    def _fit(self, reach=None):
+        """Axis ranges that show every partial, and *reach* (ratio, amplitude) too."""
         fmax = max(self.freqs, default=1.0)
         amax = max((abs(a) for a in self.amps), default=1.0)
+        if reach is not None:
+            fmax, amax = max(fmax, reach[0]), max(amax, reach[1])
         return max(fmax * 1.12, 2.4), max(amax, 1.0) * 1.15
 
     def _plot(self):
@@ -198,7 +157,8 @@ class SpectrumEditor(QWidget):
         i = self._hit(pos)
         if ev.button() == Qt.LeftButton and i >= 0 and self.valid:
             xmax, ymax = self._ranges()
-            self._drag = dict(i=i, xmax=xmax, ymax=ymax, f0=self.freqs[i], moved=False)
+            self._drag = dict(i=i, xmax=xmax, ymax=ymax, f0=self.freqs[i], a0=self.amps[i],
+                              moved=False)
             self._hot.to(1.0)
             self.setCursor(Qt.ClosedHandCursor)
             return
@@ -222,13 +182,17 @@ class SpectrumEditor(QWidget):
                 self.editStarted.emit()
             f, a = self._val(pos)
             f = float(np.clip(f, 0.01, d["xmax"]))
-            a = float(np.clip(a, 0.0, d["ymax"]))
-            if ev.modifiers() & Qt.ShiftModifier:
+            a = self._round(float(np.clip(a, 0.0, d["ymax"])))
+            mods = ev.modifiers()
+            if mods & Qt.ShiftModifier:     # wins over Alt and Ctrl
                 f = d["f0"]
-            elif ev.modifiers() & Qt.ControlModifier:
-                f = float(max(1, round(f)))
+            else:
+                if mods & Qt.ControlModifier:
+                    f = float(max(1, round(f)))
+                if mods & Qt.AltModifier:
+                    a = d["a0"]             # exactly as typed, not re-rounded
             self.freqs[d["i"]] = self._round(f)
-            self.amps[d["i"]] = self._round(a)
+            self.amps[d["i"]] = a
             self.edited.emit(list(self.freqs), list(self.amps))
             self.update()
             return
@@ -308,7 +272,12 @@ class SpectrumEditor(QWidget):
             return
 
         g = self._grow.value
-        active = self._drag["i"] if self._drag is not None else self._hover
+        if self._drag is not None:
+            active, glow = self._drag["i"], self._hot.value
+        elif self._focus is not None:
+            active, glow = self._focus, 1.0
+        else:
+            active, glow = self._hover, self._hot.value
         for i, (f, a) in enumerate(zip(*self._shown())):
             top = self._px(f, abs(a) * g)
             hot = i == active
@@ -316,10 +285,10 @@ class SpectrumEditor(QWidget):
             pen.setCapStyle(Qt.RoundCap)
             p.setPen(pen)
             p.drawLine(QPointF(top.x(), pr.bottom()), top)
-            rad = 4.0 + (2.2 * self._hot.value if hot else 0.0)
+            rad = 4.0 + (2.2 * glow if hot else 0.0)
             if hot:
                 p.setPen(Qt.NoPen)
-                p.setBrush(with_alpha(self.color, 0.22 * self._hot.value))
+                p.setBrush(with_alpha(self.color, 0.22 * glow))
                 p.drawEllipse(top, rad + 5, rad + 5)
             p.setBrush(self.color)
             p.setPen(QPen(QColor(theme.MANTLE), 1.4))
@@ -327,10 +296,10 @@ class SpectrumEditor(QWidget):
 
         label = None
         if 0 <= active < len(self.freqs):
-            label = (f"#{active + 1}   {self.freqs[active]:.4g}\u00d7   "
-                     f"amp {self.amps[active]:.3g}")
+            label = (f"{'sweeping  ' if active == self._focus else ''}#{active + 1}   "
+                     f"{format_ratio(self.freqs[active])}\u00d7   amp {self.amps[active]:.3g}")
         elif self.linked_to:
-            label = f"same as {self.linked_to}  \u00b7  drag to detach"
+            label = f"same as {self.linked_to}"
         if label:
             font = mono_font(8)
             p.setFont(font)
@@ -347,6 +316,7 @@ class SpectrumCard(QWidget):
 
     playRequested = Signal(object)
     saveRequested = Signal(object)
+    recordingRequested = Signal(object)
     deleteRequested = Signal(str)
     sourceChanged = Signal()
     spectrumChanged = Signal()
@@ -354,9 +324,9 @@ class SpectrumCard(QWidget):
     historyChanged = Signal()
 
     HISTORY = 100
-    # Label, tooltip and amplitude rule (partial ratio f, rank by frequency k = 0, 1, ...).
+    # Label, tooltip and amplitude rule(f, k): f (n in the labels) is a partial's frequency
+    # ratio, k (i in the labels) its place in pitch order, 0 for the lowest.
     FILLS = (
-        # n is a partial's frequency ratio; i is its place in pitch order (0 for the lowest).
         ("1/n", "Amplitude 1/n, where n is the partial's frequency ratio "
                 "(a partial at 2.5\u00d7 gets 0.4) \u2014 a sawtooth-like roll-off",
          lambda f, k: 1.0 / f),
@@ -378,6 +348,8 @@ class SpectrumCard(QWidget):
         self._animate_next = False
         self._morph_next = False
         self._restoring = False
+        self._locked = False
+        self._edit_start = None     # (amplitudes, Amplitudes text) when an editor edit began
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(7)
@@ -394,7 +366,14 @@ class SpectrumCard(QWidget):
                                tooltip="Save this spectrum as a preset, or manage your presets")
         self.btn_save.clicked.connect(lambda: self.saveRequested.emit(self))
         top.addWidget(self.btn_save, 0)
-        play_btn = Button(icon="ph.play-fill", kind="play", tooltip=f"Play voice {letter} alone")
+        self.btn_recording = Button(icon="ph.microphone",
+                                    tooltip="Overtone Extraction (pick peaks from "
+                                            "an audio file's spectrum)")
+        self.btn_recording.setAccessibleName("Overtone Extraction")
+        self.btn_recording.clicked.connect(lambda: self.recordingRequested.emit(self))
+        top.addWidget(self.btn_recording, 0)
+        play_btn = Button(icon="ph.play-fill", kind="play")
+        play_btn.setAccessibleName(f"Play voice {letter} alone")
         play_btn.clicked.connect(lambda: self.playRequested.emit(self))
         top.addWidget(play_btn, 0)
         lay.addLayout(top)
@@ -404,10 +383,12 @@ class SpectrumCard(QWidget):
 
         tools = QHBoxLayout()
         tools.setSpacing(4)
+        self._chips = []
         for label, tip, rule in self.FILLS:
             chip = Button(label, kind="ghost", height=26, tooltip=f"{tip}  (keeps the partials)")
             chip.clicked.connect(lambda _=False, r=rule: self.fill_amplitudes(r))
             tools.addWidget(chip)
+            self._chips.append(chip)
         tools.addStretch(1)
         self.btn_undo = Button(icon="ph.arrow-counter-clockwise", kind="ghost", height=26,
                                tooltip=f"Undo the last change to voice {letter}  (Ctrl+Z)")
@@ -435,12 +416,10 @@ class SpectrumCard(QWidget):
         self._typing.setInterval(700)
         self._typing.timeout.connect(self._commit)
 
-        self.freq_field.edit.textChanged.connect(self._on_text_changed)
-        self.amp_field.edit.textChanged.connect(self._on_text_changed)
-        # textEdited fires only for typing, not for text mirrored from the source.
-        self.freq_field.edit.textEdited.connect(self._detach)
-        self.amp_field.edit.textEdited.connect(self._detach)
         for edit in (self.freq_field.edit, self.amp_field.edit):
+            edit.textChanged.connect(self._on_text_changed)
+            # textEdited fires only for typing, not for text mirrored from the source.
+            edit.textEdited.connect(self._detach)
             edit.textEdited.connect(self._on_typed)
             edit.editingFinished.connect(self._commit)
         for _, card in self.copy_sources:
@@ -474,17 +453,11 @@ class SpectrumCard(QWidget):
                                    Qt.ToolTipRole)
         for i, (name, _, _) in enumerate(PRESETS):
             self.combo.addItem(name, f"preset:{i}")
-            self.combo.setItemData(self.combo.count() - 1, PRESET_NOTES[name],
-                                   Qt.ToolTipRole)
         user = self.store.names() if self.store is not None else []
         if user:
             self.combo.insertSeparator(self.combo.count())
             for name in user:
-                freqs, _ = self.store.get(name)
                 self.combo.addItem(name, f"user:{name}")
-                self.combo.setItemData(self.combo.count() - 1,
-                                       f"Your preset \u00b7 {len(freqs)} partials: "
-                                       f"{format_partials(freqs)}", Qt.ToolTipRole)
         self.combo.addItem("Custom", "custom")
         if current is None:
             index = 0
@@ -534,7 +507,8 @@ class SpectrumCard(QWidget):
     def is_linked(self):
         return self._kind()[0] == "link"
 
-    def _source_card(self):
+    def source_card(self):
+        """The card this voice mirrors, or None."""
         kind, i = self._kind()
         return self.copy_sources[i][1] if kind == "link" else None
 
@@ -572,7 +546,7 @@ class SpectrumCard(QWidget):
 
     def _update_tooltip(self):
         tip = self.combo.itemData(self.combo.currentIndex(), Qt.ToolTipRole)
-        self.combo.setToolTip(tip or "Spectrum source")
+        self.combo.setToolTip(tip or "")
 
     def _set_texts(self, freq_text, amp_text):
         """Replace both fields, then announce one consistent change."""
@@ -588,7 +562,7 @@ class SpectrumCard(QWidget):
         ae.textChanged.emit(ae.text())
 
     def _sync_from_source(self):
-        src = self._source_card()
+        src = self.source_card()
         if src is not None:
             self._set_texts(src.freq_field.text(), src.amp_field.text())
 
@@ -599,13 +573,19 @@ class SpectrumCard(QWidget):
 
     def _on_edit_started(self):
         self._detach()
+        self._edit_start = (list(self.editor.amps), self.amp_field.text())
         self.dragging.emit(True)
 
     def _on_edited(self, freqs, amps):
         self._detach()
-        self._set_texts(format_partials(freqs), format_partials(amps))
+        start = self._edit_start
+        # Amplitudes left as they were (Alt-drag) keep their text, digits and all.
+        amp_text = (start[1] if start is not None and list(amps) == start[0]
+                    else format_partials(amps))
+        self._set_texts(format_partials(freqs), amp_text)
 
     def _on_edit_finished(self):
+        self._edit_start = None
         self.dragging.emit(False)
         self._commit()
 
@@ -635,8 +615,26 @@ class SpectrumCard(QWidget):
         self._animate_next = False
         self.sourceChanged.emit()
         self.spectrumChanged.emit()
-        if hasattr(self, "_history"):
-            self._commit()
+        self._commit()
+
+    def set_partials(self, freqs, amps):
+        """Load partials from outside (a recording) as one undoable change, as choosing a
+        preset does; False while a sweep holds the voice."""
+        if self._locked:
+            return False
+        self._commit()
+        self.combo.blockSignals(True)
+        self.combo.setCurrentIndex(self.combo.findData("custom"))
+        self.combo.blockSignals(False)
+        self._animate_next = True
+        self._set_texts(format_partials(freqs), format_partials(amps))
+        self._select_by_text()
+        self._refresh_preview()
+        self._animate_next = False
+        self.sourceChanged.emit()
+        self.spectrumChanged.emit()
+        self._commit()
+        return True
 
     def fill_amplitudes(self, rule):
         """Re-weight the current partials by *rule*(ratio, rank)."""
@@ -667,7 +665,7 @@ class SpectrumCard(QWidget):
 
     def parsed(self):
         """(spectrum, None) or (None, reason); a linked voice reports its source."""
-        src = self._source_card()
+        src = self.source_card()
         if src is not None:
             return src.parsed()
         return parse_spectrum(self.freq_field.text(), self.amp_field.text())
@@ -675,6 +673,37 @@ class SpectrumCard(QWidget):
     def get_spectrum(self):
         """Spectrum dict, copied source, or None when the text is invalid."""
         return self.parsed()[0]
+
+    # ── sweeps ─────────────────────────────────────────────────────────────
+
+    def setLocked(self, locked, partial=None, reach=None):
+        """While a sweep drives this voice: no edits, and the swept partial stands out.
+
+        *reach* is (highest frequency ratio, highest amplitude) the sweep will reach."""
+        self._locked = bool(locked)
+        self.editor.setEnabled(not locked)
+        self.editor.setFocusPartial(partial if locked else None, reach)
+        for edit in (self.freq_field.edit, self.amp_field.edit):
+            edit.setReadOnly(locked)
+        for w in (self.combo, self.btn_save, self.btn_recording, *self._chips):
+            w.setEnabled(not locked)
+        self._update_history_buttons()
+
+    def is_locked(self):
+        return self._locked
+
+    def drive(self, freqs, amps, morph=False):
+        """Set the partials from outside (a sweep) without recording an undo step."""
+        self._morph_next = morph
+        self._on_edited(list(freqs), list(amps))
+        self._morph_next = False
+
+    def snapshot(self):
+        """The voice's current setting, for restore()."""
+        return self._state()
+
+    def restore(self, state):
+        self._restore(state)
 
     # ── undo / redo ────────────────────────────────────────────────────────
 
@@ -702,14 +731,15 @@ class SpectrumCard(QWidget):
         return self._hpos < len(self._history) - 1
 
     def undo(self):
-        self._commit()
         return self._go(-1)
 
     def redo(self):
-        self._commit()
         return self._go(1)
 
     def _go(self, step):
+        if self._locked:
+            return False
+        self._commit()
         j = self._hpos + step
         if not 0 <= j < len(self._history):
             return False
@@ -739,6 +769,6 @@ class SpectrumCard(QWidget):
         self.spectrumChanged.emit()
 
     def _update_history_buttons(self):
-        self.btn_undo.setEnabled(self._hpos > 0)
-        self.btn_redo.setEnabled(self.can_redo())
+        self.btn_undo.setEnabled(self._hpos > 0 and not self._locked)
+        self.btn_redo.setEnabled(self.can_redo() and not self._locked)
         self.historyChanged.emit()

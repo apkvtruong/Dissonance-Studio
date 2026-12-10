@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 
@@ -14,9 +15,13 @@ INTERVAL_LABELS = [
 ]
 
 
+def ratio_to_cents(ratio):
+    return 1200 * np.log2(ratio)
+
+
 def ratio_to_interval_name(ratio):
     """Label with nearest 12-TET interval and show cents deviation."""
-    cents = 1200 * np.log2(ratio)
+    cents = ratio_to_cents(ratio)
     nearest_semitone = round(cents / 100)
     deviation_cents = cents - nearest_semitone * 100
 
@@ -31,10 +36,6 @@ def ratio_to_interval_name(ratio):
         return f"{name} +{deviation_cents:.0f}\u00a2"
     else:
         return f"{name} {deviation_cents:.0f}\u00a2"
-
-
-def ratio_to_cents(ratio):
-    return 1200 * np.log2(ratio)
 
 
 RATIO_HELP = "a ratio like 1.5, 3/2 or 702c (cents)"
@@ -105,6 +106,69 @@ def note_text(freq):
 
 def format_hz(freq):
     return f"{freq:.2f}".rstrip("0").rstrip(".")
+
+
+def format_ratio(ratio, fixed=False):
+    """A frequency ratio as the app shows it: at most three decimals ('1.5', '2', '0.512',
+    '12.346'), or always three when *fixed* ('1.500'), so lists line up. A positive ratio
+    too small for that reads '<0.001' rather than 0. Display only: calculations, saved
+    files and typed fields keep the exact value."""
+    text = f"{ratio:.3f}"
+    if not fixed:
+        text = text.rstrip("0").rstrip(".")
+    return "<0.001" if ratio > 0 and float(text) == 0 else text
+
+
+def exact_hz(freq):
+    """Hz text that reads back as exactly *freq*: as format_hz() when that's exact, else
+    with every digit needed."""
+    text = format_hz(freq)
+    return text if float(text) == freq else repr(float(freq))
+
+
+# The fundamental the app starts with: middle C, rounded as it appears in the field.
+DEFAULT_REF = 261.63
+
+
+def parse_hz(text):
+    """A frequency typed in a field, or None unless it's a finite number above 0."""
+    try:
+        f = float(text)
+    except ValueError:
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+FREQ_HELP = "Hz above 0 (like 261.63) or a note (like C4, F\u266f3 or B\u266d4 -20\u00a2)"
+_NOTE = re.compile(r"([a-g])([#\u266fb\u266d]?)(-?\d+)(?:([+\-\u2212]\d+(?:\.\d*)?)(?:c|cents?)?)?")
+
+
+def parse_freq(text):
+    """A fundamental in Hz from Hz as the FUNDAMENTAL Hz field takes it ('261.63', with an
+    optional 'Hz') or a note as the app names them ('C4', 'C\u266f4' or 'C#4', 'D\u266d4' or
+    'Db4', 'D4 +37\u00a2'), 12-TET at A4 = 440 Hz.
+
+    Raises ValueError unless the result is a finite frequency above 0.
+    """
+    t = text.strip().lower().replace(" ", "").replace("\u00a2", "c")
+    if t.endswith("hz"):
+        t = t[:-2]
+    f = parse_hz(t)
+    if f is None:
+        m = _NOTE.fullmatch(t)
+        if m is None:
+            raise ValueError(f"{text!r} is not a frequency or a note")
+        letter, accidental, octave, cents = m.groups()
+        midi = (12 * (int(octave) + 1) + "c d ef g a b".index(letter)
+                + {"": 0, "#": 1, "\u266f": 1, "b": -1, "\u266d": -1}[accidental])
+        cents = float(cents.replace("\u2212", "-")) if cents else 0.0
+        try:
+            f = midi_to_freq(midi + cents / 100.0)
+        except OverflowError:
+            f = math.inf
+        if not (math.isfinite(f) and f > 0):
+            raise ValueError(f"{text!r} is out of range")
+    return f
 
 
 def just_ratio(ratio, max_den=16, max_num=48, tol_cents=12.0):

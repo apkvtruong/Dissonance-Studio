@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QFrame, QGridLayout, QHBoxLayo
                                QVBoxLayout, QWidget)
 
 from . import theme
-from .music import (cents_text, just_ratio, ratio_to_cents, ratio_to_interval_name,
-                    triad_proportion)
+from .music import (cents_text, format_ratio, just_ratio, ratio_to_cents,
+                    ratio_to_interval_name, triad_proportion)
 from .theme import diss_color, draw_icon, mono_font, with_alpha
 from .widgets import Button, Card, DissBar, rounded, SmoothScroller
 
@@ -74,7 +74,7 @@ class ResultDelegate(QStyledItemDelegate):
             text_right -= 24
         left = r.left() + 14
         width = max(10.0, text_right - left)
-        p.setFont(mono_font(10, bold=True))
+        p.setFont(vfont)
         p.setPen(QColor(theme.TEXT))
         p.drawText(QRectF(left, r.top() + 8, width, 20), Qt.AlignLeft | Qt.AlignTop,
                    index.data(ROLE_PRIMARY))
@@ -289,7 +289,8 @@ class DetailPanel(Card):
 
     def show_interval(self, ratio, diss, shared):
         self._last = ("show_interval", ratio, diss, shared)
-        self._fill("INTERVAL", f"1 : {ratio:.4f}", f"{ratio_to_cents(ratio):.1f}\u00a2",
+        self._fill("INTERVAL", f"1 : {format_ratio(ratio, fixed=True)}",
+                   f"{ratio_to_cents(ratio):.1f}\u00a2",
                    ratio_to_interval_name(ratio), self._just(ratio), diss, shared)
 
     def show_triad(self, rb, rc, diss, shared):
@@ -300,19 +301,21 @@ class DetailPanel(Card):
                     f"{cents_text(prop[3])}, {cents_text(prop[4])}</span>")
         else:
             just = f"<span style='color:{theme.MUTED}'>no small whole-number chord</span>"
-        self._fill("TRIAD", f"1 : {rb:.3f} : {rc:.3f}",
+        self._fill("TRIAD",
+                   f"1 : {format_ratio(rb, fixed=True)} : {format_ratio(rc, fixed=True)}",
                    f"{ratio_to_cents(rb):.0f}\u00a2 \u00b7 {ratio_to_cents(rc):.0f}\u00a2",
                    f"{ratio_to_interval_name(rb)} \u00b7 {ratio_to_interval_name(rc)}",
                    just, diss, shared)
 
     def show_note(self, ratio):
         self._last = ("show_note", ratio)
-        self._fill("NOTE", f"A \u00d7 {ratio:.4f}", f"{ratio_to_cents(ratio):.1f}\u00a2",
+        self._fill("NOTE", f"A \u00d7 {format_ratio(ratio, fixed=True)}",
+                   f"{ratio_to_cents(ratio):.1f}\u00a2",
                    ratio_to_interval_name(ratio), self._just(ratio), None, None)
 
     def show_voice(self, letter, source):
         self._last = ("show_voice", letter, source)
-        self._fill(f"VOICE {letter}", f"{letter} alone", "0\u00a2", "unison",
+        self._fill(f"VOICE {letter}", f"{letter} \u00d7 1.000", "0\u00a2", "unison",
                    f"<span style='color:{theme.MUTED}'>{source}</span>", None, None)
 
     def refresh(self):

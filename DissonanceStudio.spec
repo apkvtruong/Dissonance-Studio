@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import collect_data_files
 a = Analysis(
     ["dissonance_studio.py"],
     datas=collect_data_files("qtawesome") + collect_data_files("pyqtgraph")
-          + [("dissonance/*.py", "dissonance")],
+          + [("dissonance/*.py", "dissonance"), ("samples/*.wav", "samples")],
     excludes=["tkinter", "matplotlib", "PyQt5", "PyQt6", "PySide2"],
 )
 # Import the app's own modules from the .py files above rather than the archive, so they

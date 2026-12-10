@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -86,8 +87,6 @@ QSS = """
 
 QWidget {{
     color: {TEXT};
-    font-family: "Segoe UI Variable Display", "Segoe UI", "Inter", sans-serif;
-    font-size: 13px;
 }}
 QMainWindow, QDialog {{ background: {BASE}; }}
 QLabel, QCheckBox, QStackedWidget, #plain {{ background: transparent; }}
@@ -99,7 +98,6 @@ QLabel, QCheckBox, QStackedWidget, #plain {{ background: transparent; }}
 #emptyText  {{ font-size: 12px; color: {MUTED}; padding: 18px; }}
 #errorText  {{ font-size: 11px; color: {RED}; }}
 #appTitle   {{ font-size: 15px; font-weight: 700; color: {TEXT}; }}
-#appSub     {{ font-size: 11px; color: {MUTED}; }}
 #viewTitle  {{ font-size: 13px; font-weight: 700; color: {TEXT}; }}
 #detailKey  {{ font-size: 11px; color: {MUTED}; }}
 #detailKind {{ font-size: 10px; font-weight: 700; color: {BLUE}; letter-spacing: 1.6px; }}
@@ -115,7 +113,7 @@ QLabel, QCheckBox, QStackedWidget, #plain {{ background: transparent; }}
     border-radius: 14px;
 }}
 
-QLineEdit, QComboBox, QDoubleSpinBox {{
+QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{
     background: {SURFACE};
     border: 1px solid {PANEL};
     border-radius: 8px;
@@ -124,10 +122,30 @@ QLineEdit, QComboBox, QDoubleSpinBox {{
     selection-background-color: {BLUE};
     selection-color: {BASE};
 }}
-QLineEdit:hover, QComboBox:hover, QDoubleSpinBox:hover {{ border-color: {BORDER}; }}
-QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {{ border-color: {BLUE}; }}
+QLineEdit:hover, QComboBox:hover, QDoubleSpinBox:hover, QSpinBox:hover {{ border-color: {BORDER}; }}
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {{ border-color: {BLUE}; }}
 QLineEdit[invalid="true"] {{ border-color: {RED}; }}
+
+/* Drawn here rather than by the platform style, whose box vanished into the dark cards. */
 QCheckBox {{ spacing: 8px; }}
+QCheckBox:disabled {{ color: {MUTED}; }}
+QCheckBox::indicator {{
+    width: 14px; height: 14px;
+    border: 2px solid {MUTED};
+    border-radius: 5px;
+    background: {SURFACE};
+}}
+QCheckBox::indicator:hover {{ border-color: {SUBTEXT}; }}
+QCheckBox::indicator:focus {{ border-color: {BLUE}; }}
+QCheckBox::indicator:checked {{
+    border-color: {BLUE}; background: {BLUE}; image: url("__CHECK__");
+}}
+QCheckBox::indicator:checked:hover {{ border-color: {BLUE_HOVER}; background: {BLUE_HOVER}; }}
+QCheckBox::indicator:checked:focus {{ border-color: {TEXT}; }}
+QCheckBox::indicator:disabled {{ border-color: {BORDER}; background: transparent; }}
+QCheckBox::indicator:checked:disabled {{
+    border-color: {PANEL}; background: {PANEL}; image: url("__CHECK_DISABLED__");
+}}
 
 QComboBox::drop-down {{ border: none; width: 24px; background: transparent; }}
 QComboBox::down-arrow {{
@@ -154,13 +172,6 @@ QPushButton {{
 }}
 QPushButton:hover  {{ background: {PANEL}; border-color: {BORDER}; }}
 QPushButton:pressed {{ background: {BORDER}; }}
-QPushButton#primary {{
-    background: {BLUE}; color: {BASE}; border: none; font-weight: 700;
-    padding: 6px 16px;
-}}
-QPushButton#primary:hover  {{ background: {BLUE_HOVER}; }}
-QPushButton#primary:pressed {{ background: {BLUE_PRESS}; }}
-QPushButton#primary:disabled {{ background: {PANEL}; color: {MUTED}; }}
 
 QScrollArea {{ border: none; background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
@@ -193,35 +204,45 @@ QToolTip {{
 """
 
 
-def _chevron(color, hover=False):
-    """Render a small chevron to a temp PNG and return a QSS-friendly path."""
-    import tempfile
-    # Colour is in the filename so a theme switch can't reuse a cached icon.
-    name = f"dissonance_chevron_{color.lstrip('#')}_{'hover' if hover else 'idle'}.png"
+def _stroke_png(name, color, width, points):
+    """Render a round-capped polyline in *color* to a temp PNG; returns a QSS-friendly path.
+    The colour is in *name* so a theme switch can't reuse a cached icon."""
     path = Path(tempfile.gettempdir()) / name
     img = QImage(28, 28, QImage.Format_ARGB32)
     img.fill(Qt.transparent)
     p = QPainter(img)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     pen = QPen(QColor(color))
-    pen.setWidthF(3.0)
+    pen.setWidthF(width)
     pen.setCapStyle(Qt.RoundCap)
     pen.setJoinStyle(Qt.RoundJoin)
     p.setPen(pen)
-    p.drawPolyline([QPointF(8, 11), QPointF(14, 18), QPointF(20, 11)])
+    p.drawPolyline(points)
     p.end()
     img.save(str(path))
     return path.as_posix()
 
 
+def _chevron(color, hover=False):
+    """The combo box arrow (see _stroke_png)."""
+    name = f"dissonance_chevron_{color.lstrip('#')}_{'hover' if hover else 'idle'}.png"
+    return _stroke_png(name, color, 3.0, [QPointF(8, 11), QPointF(14, 18), QPointF(20, 11)])
+
+
+def _check_mark(color):
+    """The check box indicator's tick (see _stroke_png)."""
+    return _stroke_png(f"dissonance_check_{color.lstrip('#')}.png", color, 4.0,
+                       [QPointF(6, 14.5), QPointF(11.5, 20), QPointF(22, 8)])
+
+
 def build_qss(palette=None):
     pal = dict(palette or CURRENT_PALETTE)
-    accent = QColor(pal["BLUE"])
-    pal["BLUE_HOVER"] = accent.lighter(112).name()
-    pal["BLUE_PRESS"] = accent.darker(115).name()
+    pal["BLUE_HOVER"] = QColor(pal["BLUE"]).lighter(112).name()
     return (QSS.format(**pal)
                .replace("__CHEVRON__", _chevron(pal["SUBTEXT"]))
-               .replace("__CHEVRON_HOVER__", _chevron(pal["BLUE"], hover=True)))
+               .replace("__CHEVRON_HOVER__", _chevron(pal["BLUE"], hover=True))
+               .replace("__CHECK_DISABLED__", _check_mark(pal["MUTED"]))
+               .replace("__CHECK__", _check_mark(pal["BASE"])))
 
 
 _FONTS = {}
@@ -243,7 +264,7 @@ def mono_font(size=12, bold=False):
 def mix(a, b, t):
     """Linear blend of two colours (t = 0 gives a, 1 gives b)."""
     a, b = QColor(a), QColor(b)
-    t = float(np.clip(t, 0.0, 1.0))
+    t = min(max(float(t), 0.0), 1.0)
     return QColor.fromRgbF(a.redF() + (b.redF() - a.redF()) * t,
                            a.greenF() + (b.greenF() - a.greenF()) * t,
                            a.blueF() + (b.blueF() - a.blueF()) * t,
@@ -264,10 +285,10 @@ def diss_color(value):
     return mix(YELLOW, RED, (v - 0.45) / 0.55)
 
 
-GLYPHS = {"ph.play-fill": "\u25b6", "ph.stop-fill": "\u25a0", "ph.x": "\u2715",
-           "ph.sun": "\u263c", "ph.moon": "\u263e", "ph.check-circle": "\u2713",
-           "ph.warning-circle": "!", "ph.info": "i",
-           "ph.caret-left": "\u2039", "ph.caret-right": "\u203a"}
+GLYPHS = {"ph.play-fill": "\u25b6", "ph.pause-fill": "\u275a\u275a", "ph.stop-fill": "\u25a0",
+          "ph.x": "\u2715", "ph.sun": "\u263c", "ph.moon": "\u263e", "ph.check-circle": "\u2713",
+          "ph.warning-circle": "!", "ph.info": "i",
+          "ph.caret-left": "\u2039", "ph.caret-right": "\u203a"}
 _ICON_CACHE = {}
 
 
@@ -327,6 +348,11 @@ def style_title_bar(window):
 
 def apply_app_theme(app, palette_dict):
     """Switch the whole application over to *palette_dict*."""
+    font = QFont(app.font())
+    font.setFamilies(["Segoe UI Variable Display", "Segoe UI", "Inter", "sans-serif"])
+    font.setPixelSize(13)
+    if app.font() != font:
+        app.setFont(font)
     apply_palette(palette_dict)
     pg.setConfigOptions(antialias=True, background=MANTLE, foreground=TEXT)
 

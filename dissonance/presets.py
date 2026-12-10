@@ -1,4 +1,5 @@
-"""Built-in spectrum presets, spectrum parsing and the user's saved presets."""
+"""Built-in spectrum presets, spectrum parsing and the user's saved presets, on the
+NamedStore that saved scales share."""
 
 from __future__ import annotations
 
@@ -29,35 +30,6 @@ PRESETS = [
     ("Saron (Kyai Kaduk Manis)", _SARON_K, _root_rolloff(_SARON_K)),
 ]
 
-_AMPS = ("Amplitudes are a generic 1/\u221an roll-off (n = frequency ratio, 3 dB/octave), "
-         "not measured.")
-
-PRESET_NOTES = {
-    "Harmonic":
-        "Harmonic partials 1\u20136. " + _AMPS,
-    "Pan Flute (Odd Harmonics)":
-        "Odd partials 1\u201311, as in Sethares' measured pan flute (TTSS Fig. 6.8); "
-        "clarinets are similar. " + _AMPS,
-    "Glockenspiel (Ideal Bar)":
-        "Free\u2013free Euler\u2013Bernoulli bar (mode ratios exact to <0.06%), "
-        "like a glockenspiel bar. Real xylophone and marimba bars are undercut to retune "
-        "these. " + _AMPS,
-    "Bonang":
-        "Sethares' generic Javanese bonang kettle (TTSS \u00a710.3.3). Gamelans are "
-        "individually tuned, so no spectrum is canonical. " + _AMPS + " Sethares uses "
-        "equal amplitudes (\u00a710.5.1).",
-    "Saron (Swastigitha)":
-        "Sethares' generic saron key for gamelan Swastigitha, the median of its consistent "
-        "partials (TTSS \u00a710.3.1). Near an ideal bar but with lower upper partials; he "
-        "pairs it with a harmonic tone to explain that gamelan's pelog (Fig. 10.11). "
-        + _AMPS,
-    "Saron (Kyai Kaduk Manis)":
-        "Sethares' generic saron for gamelan Kyai Kaduk Manis (1997), where the partials "
-        "near 2.7 and 4.8 split into close pairs, apparently by design (TTSS \u00a710.3.1). "
-        "Explains that gamelan's pelog with a harmonic tone (Fig. 10.12). " + _AMPS,
-}
-
-
 def format_partials(values):
     """The comma-separated text the spectrum fields use for a list of numbers."""
     return ", ".join(f"{v:.4g}" for v in values)
@@ -79,32 +51,61 @@ def parse_spectrum(freq_text, amp_text):
     return {"freq": freqs, "amp": amps}, None
 
 
-class PresetStore(QObject):
-    """Spectra the user saved under a name, kept in presets.json in the app's data folder."""
+def data_path(path, filename):
+    """*path*, or *filename* in the app's data folder when *path* is None."""
+    if path is None:
+        folder = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+        path = Path(folder or Path.home()) / filename
+    return Path(path)
+
+
+def write_json(path, payload, ensure_ascii=True):
+    """Write *payload* to *path* as indented JSON, replacing the file in one step."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=ensure_ascii), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class NamedStore(QObject):
+    """Things the user saved under a name, in the order saved, kept as JSON in FILE in the
+    app's data folder: {"version": 1, KEY: [{"name": ..., **fields}, ...]}. Subclasses
+    read (_load) and write (_dump) an item's fields, add save(), and say which names are
+    built in (_reserved); NOUN names the thing in messages."""
 
     changed = Signal()
     MAX_NAME = 40
+    FILE = KEY = NOUN = ""
 
     def __init__(self, path=None, parent=None):
         super().__init__(parent)
-        if path is None:
-            folder = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
-            path = Path(folder or Path.home()) / "presets.json"
-        self.path = Path(path)
-        self._items = {}            # name -> (freqs, amps), in the order saved
+        self.path = data_path(path, self.FILE)
+        self._items = {}            # name -> item, in the order saved
         self.load_error = None
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            for item in data.get("presets", []):
-                name = str(item["name"]).strip()
-                freqs = [float(x) for x in item["freq"]]
-                amps = [float(x) for x in item["amp"]]
-                if name and freqs and len(freqs) == len(amps) and min(freqs) > 0:
-                    self._items[name] = (freqs, amps)
+            for entry in data.get(self.KEY, []):
+                name = str(entry["name"]).strip()
+                item = self._load(name, entry)
+                if name and item is not None:
+                    self._items[name] = item
         except FileNotFoundError:
             pass
         except Exception as exc:
-            self.load_error = f"Couldn't read saved presets ({exc})"
+            self.load_error = f"Couldn't read saved {self.NOUN}s ({exc})"
+
+    def _load(self, name, entry):
+        """The item in *entry* (saved as *name*), or None if it isn't usable; may raise
+        if *entry* is malformed."""
+        raise NotImplementedError
+
+    def _dump(self, item):
+        """The fields saved for *item*, after its name."""
+        raise NotImplementedError
+
+    def _reserved(self, low):
+        """Whether the lower-cased name *low* is one of the built-in names."""
+        return False
 
     def names(self):
         return list(self._items)
@@ -116,21 +117,20 @@ class PresetStore(QObject):
         """Why *name* can't be used, or None."""
         name = name.strip()
         if not name:
-            return "Give the preset a name"
+            return f"Give the {self.NOUN} a name"
         if len(name) > self.MAX_NAME:
             return f"Keep the name under {self.MAX_NAME} characters"
-        low = name.lower()
-        if low in {p[0].lower() for p in PRESETS} | {"custom"} or low.startswith("same as"):
+        if self._reserved(name.lower()):
             return f"\u201c{name}\u201d is a built-in name"
         return None
 
-    def save(self, name, freqs, amps):
+    def _put(self, name, item):
         items = dict(self._items)
-        items[name.strip()] = ([float(f) for f in freqs], [float(a) for a in amps])
+        items[name] = item
         self._write(items)
 
     def delete(self, name):
-        """Remove *name*; returns its (freqs, amps) so it can be restored."""
+        """Remove *name*; returns its item so it can be restored."""
         items = dict(self._items)
         item = items.pop(name, None)
         if item is not None:
@@ -138,11 +138,28 @@ class PresetStore(QObject):
         return item
 
     def _write(self, items):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        payload = {"version": 1, "presets": [dict(name=n, freq=f, amp=a)
-                                             for n, (f, a) in items.items()]}
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        write_json(self.path, {"version": 1, self.KEY: [dict(name=n, **self._dump(item))
+                                                       for n, item in items.items()]})
         self._items = items
         self.changed.emit()
+
+
+class PresetStore(NamedStore):
+    """Spectra the user saved under a name, kept in presets.json in the app's data folder."""
+
+    FILE, KEY, NOUN = "presets.json", "presets", "preset"
+
+    def _load(self, name, entry):
+        freqs = [float(x) for x in entry["freq"]]
+        amps = [float(x) for x in entry["amp"]]
+        return (freqs, amps) if freqs and len(freqs) == len(amps) and min(freqs) > 0 else None
+
+    def _dump(self, item):
+        freqs, amps = item
+        return dict(freq=freqs, amp=amps)
+
+    def _reserved(self, low):
+        return low in {p[0].lower() for p in PRESETS} | {"custom"} or low.startswith("same as")
+
+    def save(self, name, freqs, amps):
+        self._put(name.strip(), ([float(f) for f in freqs], [float(a) for a in amps]))

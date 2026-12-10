@@ -13,8 +13,8 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QLinearGradien
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QComboBox,
                                QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
-                               QLineEdit, QSizePolicy, QStyle, QStyleOptionViewItem,
-                               QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QLineEdit, QSizePolicy, QSplitter, QSplitterHandle, QStyle,
+                               QStyleOptionViewItem, QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from . import theme
 from .theme import diss_color, draw_icon, GLYPHS, icon_pixmap, is_dark, mix, with_alpha
@@ -84,6 +84,8 @@ class Button(QAbstractButton):
     def __init__(self, text="", icon=None, kind="default", tooltip=None, height=32,
                  parent=None):
         super().__init__(parent)
+        self._hint = None
+        self._reserve = ()
         self.setText(text)
         self.kind = kind
         self._icon = icon
@@ -101,14 +103,33 @@ class Button(QAbstractButton):
         self.updateGeometry()
         self.update()
 
+    def reserveTexts(self, *texts):
+        """Size the button for the widest of these labels, so swapping them never moves
+        its neighbours."""
+        self._reserve = texts
+        self._hint = None
+        self.updateGeometry()
+
+    def widthFor(self, compact):
+        """Width in its icon-only or labelled form, whatever form it is in now."""
+        label = self.property("fullText") if self.property("fullText") is not None \
+            else self.text()
+        if compact or not label:
+            return self._h
+        fm = QFontMetricsF(self._font())
+        w = max(fm.horizontalAdvance(t) for t in (label,) + tuple(self._reserve))
+        return int(math.ceil(w + 28 + (22 if self._icon else 0)))
+
     def setCompact(self, compact):
-        """Icon only, keeping the label in the tooltip; for tight layouts."""
+        """Icon only, keeping the label in the tooltip (unless the "compactTip" property
+        is False); for tight layouts."""
         if not self._icon or compact == (self.property("fullText") is not None):
             return
         if compact:
             self.setProperty("fullText", self.text())
             self.setProperty("fullTip", self.toolTip())
-            self.setToolTip(self.toolTip() or self.text())
+            if self.property("compactTip") is not False:
+                self.setToolTip(self.toolTip() or self.text())
             self.setText("")
         else:
             self.setText(self.property("fullText"))
@@ -118,11 +139,15 @@ class Button(QAbstractButton):
         self.update()
 
     def sizeHint(self):
-        fm = QFontMetricsF(self._font())
-        if not self.text():
-            return QSize(self._h, self._h)
-        w = fm.horizontalAdvance(self.text()) + 28 + (22 if self._icon else 0)
-        return QSize(int(math.ceil(w)), self._h)
+        # Cached: layouts ask often (on every text change near the button).
+        key = (self.text(), bool(self._icon), self._h, self.kind, self._reserve)
+        if self._hint is None or self._hint[0] != key:
+            if not self.text():
+                size = QSize(self._h, self._h)
+            else:
+                size = QSize(self.widthFor(False), self._h)
+            self._hint = (key, size)
+        return self._hint[1]
 
     def minimumSizeHint(self):
         # Header buttons may be squeezed to their icon until setCompact() catches up.
@@ -156,6 +181,8 @@ class Button(QAbstractButton):
     def changeEvent(self, ev):
         if ev.type() == QEvent.EnabledChange:
             self.update()
+        elif ev.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._hint = None
         super().changeEvent(ev)
 
     def _colors(self):
@@ -262,9 +289,7 @@ class Segmented(QWidget):
             self.update()
 
     def sizeHint(self):
-        n = len(self._labels)
-        return QSize(int(sum(self._natural(i) for i in range(n)) + 3 * (n - 1) + 8),
-                     self.height())
+        return QSize(self.widthFor(self._compact), self.height())
 
     def minimumSizeHint(self):
         return self.sizeHint() if not self._stretch else QSize(60, self.height())
@@ -647,13 +672,18 @@ class ActivityBar(QWidget):
 class LevelMeter(QWidget):
     """Tiny output level bar with fast attack and slow release."""
 
+    GAIN = 2.6
+    HEIGHT = 18
+    # RMS whose bar is under the half pixel it needs to be drawn: silence on the meter.
+    SILENT = 0.5 / (HEIGHT * GAIN)
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(4, 18)
+        self.setFixedSize(4, self.HEIGHT)
         self._level = 0.0
 
     def setLevel(self, rms):
-        target = float(np.clip(rms * 2.6, 0.0, 1.0))
+        target = float(np.clip(rms * self.GAIN, 0.0, 1.0))
         self._level = target if target > self._level else self._level * 0.82 + target * 0.18
         self.update()
 
@@ -1087,6 +1117,68 @@ class Card(QFrame):
         outer.addLayout(self.body, 1)
 
 
+class _ThrottledHandle(QSplitterHandle):
+    """Applies a live drag at most every few tens of ms, so heavy panes repaint less."""
+
+    INTERVAL_MS = 33
+
+    def __init__(self, orientation, parent):
+        super().__init__(orientation, parent)
+        self._pressed = False
+        self._offset = 0
+        self._pending = None
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(self.INTERVAL_MS)
+        self._timer.timeout.connect(self._apply)
+
+    def _pick(self, pt):
+        return pt.x() if self.orientation() == Qt.Horizontal else pt.y()
+
+    def _apply(self):
+        pos, self._pending = self._pending, None
+        if pos is not None:
+            self.moveSplitter(self.closestLegalPosition(pos))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._pressed = True
+            self._offset = self._pick(e.position().toPoint())
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if not self._pressed or not self.opaqueResize():
+            super().mouseMoveEvent(e)
+            return
+        if not (e.buttons() & Qt.LeftButton):
+            return
+        self._pending = self._pick(self.parentWidget().mapFromGlobal(
+            e.globalPosition().toPoint())) - self._offset
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._pressed = False
+            self._timer.stop()
+            self._apply()
+        super().mouseReleaseEvent(e)
+
+
+class ThrottledSplitter(QSplitter):
+    """QSplitter whose live drag is throttled (see _ThrottledHandle)."""
+
+    def createHandle(self):
+        return _ThrottledHandle(self.orientation(), self)
+
+
+def line_edit_height():
+    """A text field's natural height, for other controls that share its rows."""
+    probe = QLineEdit()
+    probe.ensurePolished()
+    return probe.sizeHint().height()
+
+
 class Field(QWidget):
     """Labelled line edit; *inline* puts the label to the left."""
 
@@ -1135,6 +1227,14 @@ class DissBar(QWidget):
         if self.value > 0:
             p.fillPath(rounded(QRectF(r.left(), r.top(), max(r.height(), r.width() * self.value),
                                       r.height()), rad), diss_color(self.value))
+
+
+def global_rect(first, last=None):
+    """Screen rectangle from *first*'s top-left to the bottom-right of *last* (default
+    *first*), e.g. the anchor of a Popover."""
+    last = first if last is None else last
+    return QRect(first.mapToGlobal(QPoint(0, 0)),
+                 last.mapToGlobal(QPoint(last.width() - 1, last.height() - 1)))
 
 
 class Popover(QWidget):
@@ -1239,3 +1339,98 @@ class Popover(QWidget):
         p.drawPath(rounded(r.adjusted(0.5, 0.5, -0.5, -0.5), 14))
         if self._opening:
             QTimer.singleShot(0, self._start_fade)
+
+
+class NamePopover(Popover):
+    """Popover asking for a name; subclasses say whether a name is usable in review()."""
+
+    accepted = Signal(str)
+
+    def __init__(self, placeholder="", max_length=60, parent=None):
+        super().__init__(parent)
+        s = self.SHADOW
+        col = QVBoxLayout(self)
+        col.setContentsMargins(s + 16, s + 13, s + 16, s + 14)
+        col.setSpacing(9)
+        self.title = QLabel()
+        self.title.setObjectName("cardTitle")
+        col.addWidget(self.title)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText(placeholder)
+        self.name.setMaxLength(max_length + 10)
+        self.name.setFixedWidth(300)
+        self.name.textChanged.connect(self._validate)
+        col.addWidget(self.name)
+        self.note = QLabel()
+        self.note.setObjectName("hint")
+        self.note.setTextFormat(Qt.RichText)
+        col.addWidget(self.note)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addStretch(1)
+        cancel = Button("Cancel", kind="ghost", height=30)
+        cancel.clicked.connect(self.dismiss)
+        row.addWidget(cancel)
+        self.btn_ok = Button("Save", kind="primary", height=30)
+        self.btn_ok.clicked.connect(self._accept)
+        row.addWidget(self.btn_ok)
+        col.addLayout(row)
+
+    def review(self, name):
+        """(why *name* can't be used or None, note to show, button text) for a stripped name."""
+        return None, "", self.btn_ok.text()
+
+    def popup(self, anchor, title, text):
+        self.title.setText(title.upper())
+        self.name.setText(text)
+        self._validate()
+        super().popup(anchor)
+        self.name.setFocus()
+        self.name.selectAll()
+
+    def _validate(self):
+        name = self.name.text().strip()
+        err, note, action = self.review(name)
+        if err and name:
+            note = f"<span style='color:{theme.RED}'>{err}</span>"
+        self.note.setText(note)
+        self.note.setVisible(bool(note))
+        if action != self.btn_ok.text():
+            self.btn_ok.setText(action)
+            self.btn_ok.updateGeometry()
+        self.btn_ok.setEnabled(err is None)
+        return err is None
+
+    def _accept(self):
+        if self._validate():
+            self.accepted.emit(self.name.text().strip())
+            self.dismiss()
+
+    def keyPressEvent(self, ev):
+        if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._accept()
+            return
+        super().keyPressEvent(ev)
+
+
+class StoreNamePopover(NamePopover):
+    """Asks for the name to save something under in *store* (a NamedStore); a name already
+    saved is offered as a replacement. MISSING is the error with no store, HINT the note
+    under a usable new name."""
+
+    MISSING = "No store"
+    HINT = ""
+
+    def __init__(self, placeholder, max_length, parent=None):
+        super().__init__(placeholder, max_length, parent)
+        self.btn_ok.setIconName("ph.floppy-disk")
+        self.store = None
+
+    def review(self, name):
+        if self.store is None:
+            return self.MISSING, "", "Save"
+        err = self.store.validate_name(name)
+        if not err and name in self.store.names():
+            return None, (f"<span style='color:{theme.YELLOW}'>Replaces your saved "
+                          f"\u201c{name}\u201d</span>"), "Replace"
+        return err, self.HINT, "Save"

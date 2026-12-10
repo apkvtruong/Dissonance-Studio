@@ -2,38 +2,100 @@
 
 from __future__ import annotations
 
+import html
 import math
+import time
 from pathlib import Path
 
 import numpy as np
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QTimer, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect,
+                               QGridLayout, QHBoxLayout,
                                QLabel, QMainWindow, QScrollArea, QSizePolicy, QSlider,
-                               QSplitter, QStackedWidget, QVBoxLayout, QWidget)
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from . import theme
-from .audio import AudioEngine, PLAY_STYLES, synthesize_multi, write_wav
+from .animation import ANIMATION_DEFAULTS
+from .audio import AudioEngine, PLAY_STYLES, style_name, synthesize_multi, write_wav
 from .chordlist import chord_ratios, ChordListPage, ChordListStore
 from .export import (FIGURE_COMMON, FIGURE_DEFAULTS, FigureEditor, reveal_in_folder,
                      safe_filename)
-from .model import MAX_GRID
-from .music import (describe_freq, format_hz, note_text, parse_ratio, parse_ratios,
-                    RATIO_HELP, ratio_to_cents, ratio_to_interval_name)
+from .model import best_triads, MAX_GRID
+from .music import (DEFAULT_REF, describe_freq, exact_hz, format_hz, format_ratio, note_text,
+                    parse_hz, parse_ratio, parse_ratios, RATIO_HELP, ratio_to_cents,
+                    ratio_to_interval_name)
+from .reference import fit_surface_height, Reference, relabel_for_reference
 from .piano import NoteButton, PianoPopup
 from .plots import ColorBarStrip, CurveView, HeatmapView, OvertoneView
 from .presets import PresetStore
+from .recording import FILE_FILTER, load_recording, RecordingError
+from .recording_panel import RecordingDialog
+from .scale import kbm_text, scala_text, ScaleStore, toggle_degree
+from .scale_panel import ScalePopover
+from .scale_player import ScalePlayer
+from .sound_panel import SoundControls
 from .results import DetailPanel, ResultList
 from .spectrum import PresetPopover, SpectrumCard
 from .surface import HAS_GL, SurfaceView
 from .surface_export import (SURFACE_CAMERA_KEYS, SURFACE_DEFAULTS, SurfaceEditor,
                              SurfaceRenderer)
+from .sweep import apply_value, SweepController, SweepSetup
+from .sweep_panel import SweepBar, SweepPopover
 from .theme import (apply_app_theme, DARK_PALETTE, icon_pixmap, is_dark, PAPER_PALETTE,
                     style_title_bar, VOICE_COLORS)
-from .widgets import (ActivityBar, Button, Card, Cover, crossfade, Field, LevelMeter,
-                      Segmented, SmoothScroller, Toast, Toggle)
+from .widgets import (ActivityBar, Button, Card, Cover, crossfade, Field, global_rect,
+                      LevelMeter, Segmented, SmoothScroller, ThrottledSplitter, Toast, Toggle)
 from .worker import ComputeWorker
+
+
+class _FundamentalTarget:
+    """The sidebar's FUNDAMENTAL Hz field as the target of a fundamental sweep: the sweep
+    writes each value into it, read-only meanwhile, and puts the text back after."""
+
+    def __init__(self, window):
+        self.w = window
+        self._held = None       # the field's text before the sweep
+
+    def value(self):
+        return parse_hz(self.w.f_ref.text())
+
+    def resting(self):
+        """The fundamental (Hz) outside the sweep: as it was before it, or as it is now."""
+        return parse_hz(self._held if self._held is not None else self.w.f_ref.text())
+
+    def snapshot(self):
+        self._held = self.w.f_ref.text()
+        return self._held
+
+    def restore(self, text):
+        w = self.w
+        self._held = None
+        w.f_ref.edit.setText(text)
+        hz = parse_hz(text)
+        if hz is not None:
+            w.ref_freq = hz
+
+    def setLocked(self, locked):
+        w = self.w
+        w.f_ref.edit.setReadOnly(locked)
+        w.btn_note.setEnabled(not locked)
+        if locked and w.piano.isVisible() and w._piano_target == "main":
+            w.piano.dismiss()
+
+    def drive(self, hz):
+        """Show *hz* as the fundamental, in text that reads back as exactly *hz*: the
+        analysis that follows reads it from there."""
+        w = self.w
+        text = exact_hz(hz)
+        # Each frame skips the field's own checks and the settings debounce: the sweep
+        # asks for the analysis itself.
+        w.f_ref.edit.blockSignals(True)
+        w.f_ref.edit.setText(text)
+        w.f_ref.edit.blockSignals(False)
+        w.ref_freq = float(text)
+        w._update_note_button()
 
 
 class MainWindow(QMainWindow):
@@ -42,16 +104,16 @@ class MainWindow(QMainWindow):
     # Below this window width only one side panel (settings or results) shows at a time.
     NARROW_BELOW = 1060
     VIEW_TITLES = (
-        ("Dissonance curve", "voice A fixed \u00b7 voice B swept"),
-        ("Dissonance surface", "voice A fixed \u00b7 voices B and C swept"),
-        ("Triad map", "voice A fixed \u00b7 B across \u00b7 C up"),
-        ("Chord lists", "named chords for listening tests \u00b7 saved automatically"),
+        ("Dissonance Curve", ""),
+        ("Dissonance Surface", "voice A fixed \u00b7 voices B and C swept"),
+        ("Dissonance Surface Heatmap", ""),
+        ("Chord List", ""),
     )
     VIEW_HINTS = (
         "click to hear  \u00b7  drag to glide  \u00b7  shift-drag to pan  \u00b7  scroll to zoom",
         "drag to rotate  \u00b7  scroll to zoom  \u00b7  click the surface to hear the triad",
-        "dark = consonant  \u00b7  click to hear  \u00b7  drag to glide  \u00b7  shift-drag to pan",
-        "Sustain and Pluck play a chord  \u00b7  drag a chord by its grip to move it  \u00b7  "
+        "",
+        "\u25b6 plays a chord with the current sound  \u00b7  drag a chord by its grip to move it  \u00b7  "
         "double-click to edit it",
     )
 
@@ -63,10 +125,12 @@ class MainWindow(QMainWindow):
         self.has_chords = chord_lists
         self.setMinimumSize(*((760, 400) if chord_lists else (700, 360)))
 
-        self.ref_freq = 261.63
+        self.ref_freq = DEFAULT_REF
         self.max_interval = 2.3
         self.step_3d = 0.005
 
+        self.reference = None       # pinned Reference the analysis is normalized to
+        self._ref_serial = 0        # last pin's token; stage payloads carry the one they used
         self.data = None            # last complete analysis
         self.curve = None           # newest curve stage; can be ahead of self.data
         self._partial = {}
@@ -79,7 +143,8 @@ class MainWindow(QMainWindow):
         self._view3d = None
         self._contours = None       # heatmap contours belonging to the data on screen
         self._dirty = set()         # 3D views that are hidden and behind on data
-        self._dragging = False
+        self._dragging = False      # continuous updates under way (see _set_live)
+        self._live_sources = set()
         self._last_sound = None
         self._overtone_ref = self.ref_freq   # fundamental of the voices in the overtone view
         self._piano_target = "main"         # which fundamental the piano popup is setting
@@ -87,19 +152,32 @@ class MainWindow(QMainWindow):
         self._shown_overtones = []
         self._fig_state = {}
         self._surface_renderer = None
+        self._export_renderer = None    # the renderer an open surface editor is using
+        self._sweep_open = False
+        self._sweep_shared = False
+        self._sweep_sound = False
+        self._sweep_glide = None
+        self._sweep_said = None
+        self._sweep_overtones_at = 0.0
         self._dot_role = "BLUE"
         self._status_kind = "info"
         self._muted_volume = None
+        self._recording_dir = None      # folder of the last recording opened
 
         self.engine = AudioEngine(self)
         self.worker = ComputeWorker(self)
         self.presets = PresetStore(parent=self)
+        self.scales = ScaleStore(parent=self)
+        self.scale = None           # the scale drawn over the curve, if any
+        self._scale_last = None     # the scale controls' state when last on, for Scale
         self.chord_store = ChordListStore(parent=self) if chord_lists else None
         self._debounce = self._timer(200, self._submit)
         self._slow = self._timer(160, self._show_busy)
         self._surface_wait = self._timer(120, self._show_surface_early)
         self._glide_tick = self._timer(33, self._glide_ui)
         self._warm_note = self._timer(1500, self._note_compiling)
+        self._rows_timer = self._timer(125, self._flush_rows)
+        self._pending_rows = {}
 
         self._build_ui()
 
@@ -114,7 +192,7 @@ class MainWindow(QMainWindow):
         self._status("Preparing the dissonance engine\u2026", "YELLOW", "busy")
         self._warm_note.start()
         self.worker.start()
-        self.analyse()
+        self._submit()
 
     def _timer(self, ms, slot):
         t = QTimer(self)
@@ -139,7 +217,7 @@ class MainWindow(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(12)
         self.sidebar = self._build_sidebar()
-        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter = ThrottledSplitter(Qt.Horizontal)
         self.splitter.setHandleWidth(12)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self.sidebar)
@@ -171,13 +249,66 @@ class MainWindow(QMainWindow):
             lambda on: (self.btn_note if self._piano_target == "main"
                         else self.chords_page.btn_note).setOpen(on))
         self.preset_pop = PresetPopover(self)
-        self.preset_pop.saveRequested.connect(self._save_preset)
+        self.preset_pop.accepted.connect(self._save_preset)
         self._preset_card = None
+
+        self._fundamental_target = _FundamentalTarget(self)
+        self.sweeper = SweepController(self._cards(), self, self._fundamental_target)
+        self.sweeper.moved.connect(self._on_sweep_moved)
+        self.sweeper.driven.connect(lambda: self._debounce.start(0))
+        self.sweeper.stateChanged.connect(self._on_sweep_state)
+        self.sweeper.live.connect(lambda on: self._set_live("sweep", on))
+        self.sweep_pop = SweepPopover(self)
+        self.sweep_pop.setSpectra([card.get_spectrum() for card in self._cards()])
+        self.sweep_pop.setFundamental(self.ref_freq)
+        self.sweep_pop.setSweep(self.sweeper.sweep)
+        self.sweep_pop.changed.connect(self._on_sweep_settings)
+        self.sweep_pop.playRequested.connect(self._sweep_play)
+        self.scale_pop = ScalePopover(self.scales, self)
+        self.scale_pop.scaleChanged.connect(self._on_scale_changed)
+        self.scale_pop.failed.connect(lambda msg: self._notify(msg, "error"))
+        self.scale_pop.saved.connect(
+            lambda name: self._status(f"Saved scale \u201c{name}\u201d", "GREEN", "info"))
+        self.scale_pop.exportRequested.connect(self._export_scala)
+        self.scale_player = ScalePlayer(self.engine, self._scale_sound_source, self)
+        self._update_note_button()
+        self.scale_player.failed.connect(lambda msg: self._notify(msg, "error"))
+        self.scale_player.connectPrompt.connect(self._prompt_midi)
+        self.scale_player.stopRequested.connect(self._stop_audio)
+        self.scale_player.fundamentalRequested.connect(self._on_midi_fundamental)
+        self.scale_player.notesChanged.connect(self.curve_view.setScalePlaying)
+        self.settings_page = QScrollArea()
+        self.settings_page.setWidgetResizable(True)
+        self.settings_page.setFrameShape(QFrame.NoFrame)
+        self.settings_page.setWidget(self.scale_player)
+        self.settings_window = QDialog(self)
+        self.settings_window.setWindowTitle("Settings - Dissonance Studio")
+        self.settings_window.setModal(False)
+        self.settings_window.setMinimumSize(640, 360)
+        settings_layout = QVBoxLayout(self.settings_window)
+        settings_layout.setContentsMargins(16, 12, 16, 16)
+        settings_layout.addWidget(self.settings_page)
+        self.settings_window.finished.connect(
+            lambda _: self.btn_settings.setChecked(False))
+        self.scale_player.contentSizeChanged.connect(
+            lambda: QTimer.singleShot(0, self._resize_settings_window))
+        self.voice_seg.changed.connect(lambda _: self.scale_player.stop_all())
+        self.style_seg.changed.connect(lambda _: self.scale_player.stop_all())
+        if self.scale_player.load_error:
+            self._notify(self.scale_player.load_error, "error")
+        bar = self.sweep_bar
+        bar.playClicked.connect(self._sweep_play)
+        bar.stopClicked.connect(self.sweeper.stop)
+        bar.closeClicked.connect(lambda: self._show_sweep(False))
+        bar.scrubStarted.connect(self._sweep_scrub_start)
+        bar.scrubMoved.connect(lambda f: self.sweeper.seek(f * self.sweeper.sweep.duration))
+        bar.scrubEnded.connect(self._sweep_scrub_end)
+        self._update_sweep_bar()
 
         QShortcut(QKeySequence("Ctrl+Z"), self, lambda: self._history_step(-1))
         QShortcut(QKeySequence("Ctrl+Y"), self, lambda: self._history_step(1))
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, lambda: self._history_step(1))
-        QShortcut(QKeySequence(Qt.Key_Escape), self, self.engine.stop)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._stop_audio)
         QShortcut(QKeySequence(Qt.Key_Space), self, self._replay)
         self._switch_tab(0, animate=False)
 
@@ -200,10 +331,7 @@ class MainWindow(QMainWindow):
         titles.setSpacing(0)
         title = QLabel("Dissonance Studio")
         title.setObjectName("appTitle")
-        sub = QLabel("Plomp\u2013Levelt \u00b7 Sethares sensory dissonance")
-        sub.setObjectName("appSub")
         titles.addWidget(title)
-        titles.addWidget(sub)
         left.addWidget(self.title_box)
         left.addStretch(1)
 
@@ -229,7 +357,7 @@ class MainWindow(QMainWindow):
         self.meter = LevelMeter()
         right.addWidget(self.meter)
         self.btn_stop = Button(icon="ph.stop-fill", kind="danger", tooltip="Stop audio  (Esc)")
-        self.btn_stop.clicked.connect(self.engine.stop)
+        self.btn_stop.clicked.connect(self._stop_audio)
         right.addWidget(self.btn_stop)
         right.addSpacing(2)
         right.addWidget(self._vsep())
@@ -237,6 +365,12 @@ class MainWindow(QMainWindow):
         self.btn_theme = Button(icon="ph.sun", kind="ghost", tooltip="Switch to the light theme")
         self.btn_theme.clicked.connect(self._toggle_theme)
         right.addWidget(self.btn_theme)
+        self.btn_settings = Button(icon="ph.gear-six", kind="ghost",
+                                   tooltip="Keyboard and MIDI settings")
+        self.btn_settings.setAccessibleName("Settings")
+        self.btn_settings.setCheckable(True)
+        self.btn_settings.clicked.connect(self._toggle_settings)
+        right.addWidget(self.btn_settings)
         self._top_right = right
 
         grid.addLayout(left, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
@@ -270,8 +404,21 @@ class MainWindow(QMainWindow):
         col.setSpacing(10)
 
         voices = Card("voices")
+        voice_row = QHBoxLayout()
+        voice_row.setSpacing(8)
         self.voice_seg = Segmented(["A", "B", "C"])
-        voices.body.addWidget(self.voice_seg)
+        voice_row.addWidget(self.voice_seg, 1)
+        self.btn_sweep = Button("Sweep", "ph.film-strip", height=28,
+                                tooltip="Sweep the voices: move a partial of voice A, B or "
+                                        "C, or the fundamental under all of them, over time "
+                                        "and watch (and hear) everything follow")
+        self.btn_sweep.setAccessibleName("Sweep the voices")
+        self.btn_sweep.clicked.connect(self._on_sweep_button)
+        policy = self.btn_sweep.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)      # hidden on Chords; the selector stays put
+        self.btn_sweep.setSizePolicy(policy)
+        voice_row.addWidget(self.btn_sweep, 0, Qt.AlignVCenter)
+        voices.body.addLayout(voice_row)
         self.voice_stack = QStackedWidget()
         self.card_a = SpectrumCard("A", store=self.presets)
         self.card_b = SpectrumCard("B", copy_sources=[("A", self.card_a)], store=self.presets)
@@ -280,6 +427,7 @@ class MainWindow(QMainWindow):
         for card in self._cards():
             card.playRequested.connect(self._play_card)
             card.saveRequested.connect(self._open_preset_popover)
+            card.recordingRequested.connect(self._open_recording)
             card.deleteRequested.connect(self._delete_preset)
             card.sourceChanged.connect(self._label_voice_tabs)
             card.spectrumChanged.connect(self._on_inputs_changed)
@@ -295,7 +443,7 @@ class MainWindow(QMainWindow):
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(8)
-        self.f_ref = Field("FUNDAMENTAL Hz", "261.63")
+        self.f_ref = Field("FUNDAMENTAL Hz", format_hz(DEFAULT_REF))
         self.f_max = Field("MAX RATIO", "2.3")
         self.f_step = Field("3D STEP", "0.005")
         self.f_ref.edit.ensurePolished()
@@ -324,25 +472,29 @@ class MainWindow(QMainWindow):
         style_row = QHBoxLayout()
         style_row.setSpacing(10)
         self.style_seg = Segmented(list(PLAY_STYLES), height=30)
-        self.style_seg.setToolTip("How clicked sounds are played: held or plucked\n"
-                                  "(glides on the plots are always held)")
+        self.style_seg.setToolTip("How clicked sounds are played: plucked or held")
         style_row.addWidget(self.style_seg, 1)
         self.arpeggio = Toggle("Arpeggio",
                                tooltip="Bring the voices in one after another, then together")
         style_row.addWidget(self.arpeggio, 0)
         manual.body.addLayout(style_row)
+        self.sound_controls = SoundControls(parent=manual)
+        self.sound_controls.changed.connect(self._on_sound_changed)
+        self.sound_controls.failed.connect(lambda msg: self._notify(msg, "error"))
+        manual.body.addWidget(self.sound_controls)
         self.f_note = Field("Note A", "1.0", inline=True)
         self.f_interval = Field("A + B", "1.5", inline=True)
         self.f_triad = Field("Triad B, C", "1.25, 1.5", inline=True)
-        rows = ((self.f_note, self._play_manual_note, "Play voice A on its own at this ratio"),
-                (self.f_interval, self._play_manual_interval, "Play A with B at this ratio"),
-                (self.f_triad, self._play_manual_triad, "Play A, B and C at these ratios"))
-        for field, slot, tip in rows:
+        rows = ((self.f_note, self._play_manual_note, "Play note A"),
+                (self.f_interval, self._play_manual_interval, "Play A + B"),
+                (self.f_triad, self._play_manual_triad, "Play triad B, C"))
+        for field, slot, name in rows:
             field.edit.setToolTip(f"Type {RATIO_HELP}")
             row = QHBoxLayout()
             row.setSpacing(6)
             row.addWidget(field, 1)
-            btn = Button(icon="ph.play-fill", kind="play", tooltip=tip)
+            btn = Button(icon="ph.play-fill", kind="play")
+            btn.setAccessibleName(name)
             btn.clicked.connect(slot)
             row.addWidget(btn, 0)
             manual.body.addLayout(row)
@@ -351,6 +503,7 @@ class MainWindow(QMainWindow):
         # Each style keeps its own save length, starting at the length a click plays.
         self._style_lengths = [f"{spec[2]:g}" for spec in PLAY_STYLES.values()]
         self._style_index = 0
+        self._custom_sound = False      # whether f_duration shows the custom click length
         self.style_seg.changed.connect(self._on_style_changed)
         self.f_duration = Field("Length (s)", self._style_lengths[0], inline=True)
         row.addWidget(self.f_duration, 1)
@@ -361,6 +514,7 @@ class MainWindow(QMainWindow):
         row.addWidget(btn_wav, 0)
         manual.body.addLayout(row)
         col.addWidget(manual)
+        self._on_sound_changed()
 
         # No trailing stretch: spare height goes to the spectrum editor, so the cards
         # reach the bottom like the plot and results columns.
@@ -392,26 +546,49 @@ class MainWindow(QMainWindow):
         self.shade_seg.setToolTip("Surface shading: flat colour or shaded")
         self.shade_seg.changed.connect(lambda i: self.surface_view.setLit(i == 1))
         head.addWidget(self.shade_seg)
+        self.btn_pin = Button("Pin", "ph.push-pin",
+                              tooltip=self.PIN_TIP)
+        self.btn_pin.reserveTexts("Pin", "Unpin")
+        self.btn_pin.clicked.connect(self._on_pin_clicked)
+        head.addWidget(self.btn_pin)
+        self.btn_scale = Button("Scale", "ph.music-notes",
+                                tooltip=self.SCALE_TIP)
+        self.btn_scale.setCheckable(True)
+        self.btn_scale.clicked.connect(self._on_scale_button)
+        self.btn_scale_menu = Button(icon="ph.caret-down", tooltip=self.SCALE_MENU_TIP)
+        self.btn_scale_menu.setFixedWidth(22)
+        self.btn_scale_menu.setAccessibleName("Scale settings")
+        self.btn_scale_menu.setAccessibleDescription(self.SCALE_MENU_TIP)
+        self.btn_scale_menu.clicked.connect(self._on_scale_menu)
+        scale_row = QHBoxLayout()
+        scale_row.setSpacing(self.SCALE_MENU_GAP)
+        scale_row.addWidget(self.btn_scale)
+        scale_row.addWidget(self.btn_scale_menu)
+        head.addLayout(scale_row)
         self.btn_export = Button("Save figure\u2026", "ph.image",
                                  tooltip="Open the figure editor for a publication-ready export")
         self.btn_export.clicked.connect(self._export_figure)
         head.addWidget(self.btn_export)
-        self.btn_reset_view = Button("Reset view", "ph.arrow-counter-clockwise",
-                                     tooltip="Reset the view")
+        self.btn_reset_view = Button("Reset view", "ph.arrow-counter-clockwise")
+        # No tooltip even when compact; the name keeps the icon-only form accessible.
+        self.btn_reset_view.setProperty("compactTip", False)
+        self.btn_reset_view.setAccessibleName("Reset view")
         self.btn_reset_view.clicked.connect(self._reset_view)
         head.addWidget(self.btn_reset_view)
-        for b in (self.btn_export, self.btn_reset_view):
+        for b in (self.btn_scale, self.btn_pin, self.btn_export,
+                  self.btn_reset_view):
             b.setProperty("shrinkable", True)
             b.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         for label in (self.view_title, self.view_sub):
             label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
             label.setMinimumWidth(1)
+            # Same row height with or without header buttons, so titles line up across tabs.
+            label.setMinimumHeight(self.btn_pin.sizeHint().height())
         self.btn_panel = Button(icon="ph.list-numbers", kind="ghost",
                                 tooltip="Show the results and inspector")
         self.btn_panel.clicked.connect(self._toggle_side_panel)
         self.btn_panel.hide()
         head.addWidget(self.btn_panel)
-        self._plot_head = head
         self.plot_card = card
         card.installEventFilter(self)
         inner.addLayout(head)
@@ -451,6 +628,9 @@ class MainWindow(QMainWindow):
             self.chords_page.notify.connect(self._notify)
             self.stack.addWidget(self.chords_page)
         inner.addWidget(self.stack, 1)
+        self.sweep_bar = SweepBar()
+        self.sweep_bar.hide()
+        inner.addWidget(self.sweep_bar)
         col.addWidget(card, 1)
 
         ot = Card("overtones", margins=(14, 9, 12, 6))
@@ -475,6 +655,7 @@ class MainWindow(QMainWindow):
 
         cv, hv = self.curve_view, self.heatmap_view
         cv.picked.connect(self._play_interval_ratio)
+        cv.scaleDegreeToggled.connect(self._toggle_scale_degree)
         cv.scrubStarted.connect(lambda r: self._glide_begin("interval", r))
         cv.scrubMoved.connect(lambda r: self._glide_move(r))
         cv.scrubEnded.connect(self._glide_end)
@@ -586,6 +767,11 @@ class MainWindow(QMainWindow):
     def _notify(self, text, kind="ok", action=None):
         self.toast.show_message(text, kind, action)
 
+    def _prompt_midi(self, text, label, connect):
+        # Connect once the toast has closed, so an error can replace the prompt.
+        self.toast.show_message(text, "info", (label, lambda: QTimer.singleShot(0, connect)),
+                                timeout=10000)
+
     def _refresh_chrome_icons(self):
         dpr = max(self.devicePixelRatioF(), QApplication.primaryScreen().devicePixelRatio())
         pm = icon_pixmap("ph.waves", theme.BLUE, 26, dpr)
@@ -597,8 +783,6 @@ class MainWindow(QMainWindow):
                                   "Switch to the dark theme")
 
     def _label_voice_tabs(self):
-        if not hasattr(self, "voice_seg"):
-            return
         for i, card in enumerate(self._cards()):
             text = card.letter
             if card.is_linked():
@@ -616,15 +800,86 @@ class MainWindow(QMainWindow):
         if self.tabs.currentIndex() != index:
             self.tabs.setCurrentIndex(index, animate=animate)
         self.shade_seg.setVisible(index == 1 and HAS_GL)
+        self.btn_scale.setVisible(index == 0)
+        self.btn_scale_menu.setVisible(index == 0)
+        self.btn_sweep.setVisible(index < 3)
+        self.btn_pin.setVisible(index < 3)
         self.btn_export.setVisible(index < 3)
         self.btn_reset_view.setVisible(index < 3)
+        self._update_reference_ui()
+        self.sweep_bar.setVisible(self._sweep_open and index < 3)
         title, sub = self.VIEW_TITLES[index]
         self.view_title.setText(title)
         self.view_sub.setText(sub)
         self.view_hint.setText(self.VIEW_HINTS[index])
+        self._fit_view_hint()
         self.curve_view.hideCrosshair()
         self.heatmap_view.hideCrosshair()
         self._fit_plot_header()
+
+    def _fit_settings_window(self, keep_width=False):
+        available = self.screen().availableGeometry()
+        player = self.scale_player
+        widgets = [player] + player.findChildren(QWidget)
+        for widget in widgets:
+            widget.ensurePolished()
+        # Activating a layout never reaches the layouts of child widgets such as the cards,
+        # and hidden widgets ignore layout requests, so rows changed while Settings was
+        # closed would keep their old sizes. Refresh every layout, innermost first.
+        for widget in reversed(widgets):
+            layout = widget.layout()
+            if layout is not None and not widget.isWindow():
+                layout.invalidate()
+                layout.activate()
+        margins = self.settings_window.layout().contentsMargins()
+        scroll = self.settings_page.verticalScrollBar().sizeHint().width()
+        if keep_width:
+            width = self.settings_window.width() - margins.left() - margins.right() - scroll
+        else:
+            width = max(640, player.sizeHint().width())
+        width = min(width, available.width() - 40
+                    - margins.left() - margins.right() - scroll)
+        # Reserve the taller input card, including wrapped MIDI status and scale help,
+        # even while the computer-keyboard page is selected.
+        player.input_pages.setMinimumHeight(max(
+            max(card.sizeHint().height(), card.layout().totalHeightForWidth(width))
+            for card in (player.computer_card, player.midi_card)))
+        player.layout().invalidate()
+        player.layout().activate()
+        height = max(player.layout().totalHeightForWidth(width), player.sizeHint().height())
+        self.settings_window.resize(
+            min(width + margins.left() + margins.right() + scroll,
+                available.width() - 40),
+            min(height + margins.top() + margins.bottom(),
+                available.height() - 80))
+
+    def _resize_settings_window(self):
+        if self.settings_window.isVisible():
+            self._fit_settings_window(keep_width=True)
+
+    def _toggle_settings(self):
+        opening = not self.settings_window.isVisible()
+        self.btn_settings.setChecked(opening)
+        if opening:
+            self.scale_player.refresh_ports()
+            first = not getattr(self, "_settings_positioned", False)
+            if first:
+                self._fit_settings_window()
+                self.settings_window.move(
+                    self.frameGeometry().center() - self.settings_window.rect().center())
+                self._settings_positioned = True
+            style_title_bar(self.settings_window)
+            self.settings_window.show()
+            if first:
+                # Showing gives the keyboard maps their real width, which can reflow their
+                # key labels, so settle the height before the first paint.
+                self._fit_settings_window(keep_width=True)
+            self.settings_window.raise_()
+            self.settings_window.activateWindow()
+            self.scale_player.setFocus()
+        else:
+            self.settings_window.close()
+            self.curve_view.setFocus()
 
     # ── responsive layout ──────────────────────────────────────────────────
 
@@ -663,23 +918,46 @@ class MainWindow(QMainWindow):
                 break
         self.title_box.setVisible(show_title)
         self.tabs.setCompact(compact)
-        self.view_hint.setVisible(w >= 1100)
+        self._fit_view_hint()
+
+    def _fit_view_hint(self):
+        self.view_hint.setVisible(bool(self.view_hint.text())
+                                  and self.centralWidget().width() - 24 >= 1100)
 
     def _fit_plot_header(self):
-        if not hasattr(self, "plot_card"):
-            return
+        """Pick the button and title forms from measured widths and apply only the result,
+        so the header never passes through trial layouts."""
         avail = self.plot_card.width() - 26
-        buttons = (self.btn_export, self.btn_reset_view)
-        stages = ((True, True, False), (True, False, False), (True, False, True),
-                  (False, False, True))
-        for title, sub, compact in stages:
-            self.view_title.setVisible(title)
-            self.view_sub.setVisible(sub)
+        on_plot = self.stack.currentIndex() < 3
+        buttons = (self.btn_scale, self.btn_pin, self.btn_export,
+                   self.btn_reset_view)
+        extra = self.btn_panel.sizeHint().width() if not self.btn_panel.isHidden() else None
+        # The settings arrow sits beside Scale as one header item and never compacts.
+        arrow = self.SCALE_MENU_GAP + self.btn_scale_menu.minimumWidth()
+
+        def need(compact, shade, title, sub):
+            widths = [extra] if extra else []
+            if on_plot:
+                widths += [b.widthFor(compact) + (arrow if b is self.btn_scale else 0)
+                           for b in buttons]
+                if shade:
+                    widths.append(self.shade_seg.sizeHint().width())
+            widths += [self.view_title.sizeHint().width()] * title
+            widths += [self.view_sub.sizeHint().width()] * (sub and bool(self.view_sub.text()))
+            return sum(widths) + 8 * len(widths)
+
+        # Buttons: sized for the widest header (shading toggle included, title dropped), so
+        # they keep one size on every view. The title only ever takes what is left over.
+        compact = need(False, HAS_GL, False, False) > avail
+        shade = HAS_GL and on_plot and self.stack.currentIndex() == 1
+        for show_title, show_sub in ((True, True), (True, False), (False, False)):
+            if need(compact, shade, show_title, show_sub) <= avail:
+                break
+        self.view_title.setVisible(show_title)
+        self.view_sub.setVisible(show_sub and bool(self.view_sub.text()))
+        if on_plot:
             for b in buttons:
                 b.setCompact(compact)
-            self._plot_head.invalidate()
-            if self._plot_head.sizeHint().width() <= avail:
-                break
 
     def _fit_overtones(self):
         """Give a short plot area to the plot itself; the overtones come back with room."""
@@ -754,11 +1032,6 @@ class MainWindow(QMainWindow):
 
     # ── computation ────────────────────────────────────────────────────────
 
-    def analyse(self):
-        """Recompute everything now and reset the views."""
-        self._debounce.stop()
-        self._submit(reset=True)
-
     def _on_inputs_changed(self):
         self._debounce.start(0 if self._dragging else 200)
 
@@ -768,12 +1041,23 @@ class MainWindow(QMainWindow):
             self._debounce.start(350)
 
     def _on_dragging(self, active):
-        self._dragging = active
         # Drag-time jobs skip the heatmap contours; one more pass draws them.
-        if not active:
+        self._set_live("drag", active)
+
+    def _set_live(self, source, on):
+        """Continuous updates (a partial being dragged, a sweep playing) get lighter,
+        unmorphed analysis; once the last of them ends, one full pass follows."""
+        was = self._dragging
+        if on:
+            self._live_sources.add(source)
+        else:
+            self._live_sources.discard(source)
+        self._dragging = bool(self._live_sources)
+        if was and not self._dragging:
             self._debounce.start(0)
 
-    def _submit(self, reset=False):
+    def _submit(self):
+        """Send the current voices and settings to the worker (analysis is always live)."""
         if not self._read_settings():
             return
         spectra = []
@@ -783,16 +1067,28 @@ class MainWindow(QMainWindow):
                 self._status(f"Voice {card.letter}: {err}", "RED", "input-error")
                 return
             spectra.append(spec)
-        self._job_reset = (self._job_reset or reset or self.curve is None
+        # The views reset on the first result and whenever MAX RATIO changes.
+        self._job_reset = (self._job_reset or self.curve is None
                            or self.curve["max_interval"] != self.max_interval)
-        self._gen = self.worker.submit(dict(spectra=tuple(spectra), ref=self.ref_freq,
-                                            max_interval=self.max_interval,
-                                            step_3d=self.step_3d,
-                                            contours=not self._dragging),
-                                       preempt=not self._dragging)
+        params = dict(spectra=tuple(spectra), ref=self.ref_freq,
+                      max_interval=self.max_interval, step_3d=self.step_3d,
+                      contours=not self._dragging, live=self._dragging,
+                      # Live updates skip the triad space while nothing on screen shows it;
+                      # the full pass after them brings it up to date.
+                      curve_only=self._dragging and not self._shows_triads())
+        if self.sweeper.engaged:
+            params["sweep"] = self._sweep_job(spectra)
+        if self.reference is not None:
+            params["reference"] = self.reference.params()
+        self._gen = self.worker.submit(params, preempt=not self._dragging)
         self._busy = True
         if not self._slow.isActive():
             self._slow.start()
+
+    def _shows_triads(self):
+        """Whether the surface, the heatmap or the Triads list is on screen."""
+        triads_list = self.res_tabs.currentIndex() == 1 and self.results_panel.isVisible()
+        return self.stack.currentIndex() in (1, 2) or triads_list
 
     def _show_busy(self):
         if self._busy and self._ready and not self._dragging:
@@ -813,7 +1109,13 @@ class MainWindow(QMainWindow):
         if gen == self._gen:
             self.activity.setProgress(fraction)
 
+    def _reference_id(self):
+        return self.reference.token if self.reference is not None else None
+
     def _on_stage(self, gen, name, payload):
+        # A result made against another reference (or none) is on the wrong scale.
+        if name != "contours" and payload.get("reference_id") != self._reference_id():
+            return
         if name == "contours":
             if gen == self._shown_gen:
                 self._contours = payload["contours"]
@@ -831,6 +1133,8 @@ class MainWindow(QMainWindow):
             self.curve = payload
             if self.chords_page is not None:
                 self.chords_page.setAnalysisRange(self.max_interval, self.step_3d)
+            self.curve_view.setSweepCurves(payload.get("sweep_curves"))
+            self._show_reference_curve(payload["max_interval"])
             self.curve_view.setData(payload["ratios_2d"], payload["diss_2d"],
                                     payload["minima_x"], payload["minima_y"],
                                     payload["max_interval"], reset_view=self._job_reset,
@@ -844,7 +1148,10 @@ class MainWindow(QMainWindow):
             self.data = dict(self._partial)
             self._contours = None
             if self._surface_renderer is not None:
-                self._surface_renderer.close()
+                # A surface figure editor still open keeps its renderer; it is closed
+                # once that editor is done.
+                if self._surface_renderer is not self._export_renderer:
+                    self._surface_renderer.close()
                 self._surface_renderer = None
             if gen == self._gen:
                 self._finish_job()
@@ -856,22 +1163,28 @@ class MainWindow(QMainWindow):
         self._slow.stop()
         self.activity.finish()
         if self._status_kind in ("busy", "input-error", "analysis-error"):
-            self._status("Ready \u2014 click any plot or list entry to hear it", "GREEN")
+            if self.sweeper.engaged:
+                self._sweep_said = None
+                self._say_sweep()
+            else:
+                self._status("Ready \u2014 click any plot or list entry to hear it", "GREEN")
 
     def _show_surface_early(self):
         """Slow triad search (no Numba): show the surface before its markers arrive."""
         p = self._partial
         if "x_3d" in p and "tri_x" not in p:
             empty = np.array([])
-            self._view3d = (p["x_3d"], p["y_3d"], p["z_3d"], empty, empty, empty)
+            self._view3d = (p["x_3d"], p["y_3d"], p["z_3d"], empty, empty, empty,
+                            p.get("levels"), self.reference is not None)
             self._contours = None
             self._dirty = {1, 2}
             self._ensure_view(self.stack.currentIndex())
-            self._set_bar_levels(p["z_3d"])
+            self._set_bar_levels(p["z_3d"], p.get("levels"))
 
-    def _set_bar_levels(self, z):
+    def _set_bar_levels(self, z, levels=None):
+        lo, hi = levels if levels is not None else (float(z.min()), float(z.max()))
         for bar in (self.surface_bar, self.heatmap_bar):
-            bar.setLevels(float(z.min()), float(z.max()))
+            bar.setLevels(lo, hi)
 
     def _on_failed(self, gen, message):
         if gen != self._gen:
@@ -881,6 +1194,87 @@ class MainWindow(QMainWindow):
         self.activity.finish()
         self._status(f"Computation failed: {message}", "RED", "analysis-error")
         self._notify(f"Computation failed: {message}", "error")
+
+    # ── pinned reference ───────────────────────────────────────────────────
+
+    def pin_reference(self):
+        """Hold the current curve and surface as the reference, replacing any earlier one.
+        From now on the analysis is normalized to the reference's peak."""
+        d = self.data
+        if d is None or self._busy or d.get("reference_id") != self._reference_id():
+            self._status("Wait for the analysis to finish before pinning it", "RED",
+                         "input-error")
+            return False
+        candidate = Reference.from_data(dict(d, ref_freq=self.ref_freq), self._ref_serial + 1)
+        if candidate.zero_peak:
+            text = (f"Can't pin: the {candidate.zero_peak} has no dissonance (its peak is 0), "
+                    f"so there is nothing to measure against")
+            self._status(text, "RED", "input-error")
+            self._notify(text, "error")
+            return False
+        self._ref_serial += 1
+        self.reference = candidate
+        self._reference_changed("Pinned the current analysis as the reference — the "
+                                "analysis is now measured against its peak")
+        return True
+
+    def clear_reference(self):
+        """Drop the pinned reference; the analysis goes back to its own peak."""
+        if self.reference is None:
+            return
+        self.reference = None
+        self._reference_changed("Reference removed — the analysis is normalized to its "
+                                "own peak again")
+
+    def _reference_changed(self, message):
+        self._show_reference_curve(self._view_xmax())
+        if self._view3d is not None:
+            self._show_reference_surface(float(self._view3d[0][-1]))
+        self._update_reference_ui()
+        self._debounce.start(0)
+        self._status(message, "BLUE")
+
+    def _show_reference_curve(self, xmax):
+        if self.reference is None:
+            self.curve_view.setReference(None, None)
+        else:
+            self.curve_view.setReference(*self.reference.curve(xmax))
+
+    def _show_reference_surface(self, xmax):
+        shown = self.reference.surface(xmax) if self.reference is not None else None
+        self.surface_view.setReference(*(shown if shown is not None else (None, None, None)))
+
+    SCALE_TIP = "Turn the scale overlay and keyboard playing on or off."
+    SCALE_MENU_TIP = "Scale settings: choose the scale drawn on the curve"
+    SCALE_MENU_GAP = 2
+    PIN_TIP = ("Pin the current curve and surface as a fixed reference to compare against. "
+               "While pinned, the analysis is normalized to the reference's peak")
+    UNPIN_TIP = ("Remove the pinned reference and go back to normalizing the analysis to its "
+                 "own peak. To replace it, unpin and pin again")
+
+    def _on_pin_clicked(self):
+        if self.reference is None:
+            self.pin_reference()
+        else:
+            self.clear_reference()
+
+    def _set_pin_button(self, pinned):
+        """Pin / Unpin look; written through the stored full text while the button is
+        compact, so a later un-compacting shows the current state."""
+        b = self.btn_pin
+        text, tip = ("Unpin", self.UNPIN_TIP) if pinned else ("Pin", self.PIN_TIP)
+        b.setIconName("ph.push-pin-slash" if pinned else "ph.push-pin")
+        if b.property("fullText") is not None:
+            b.setProperty("fullText", text)
+            b.setProperty("fullTip", tip)
+        else:
+            b.setText(text)
+        b.setToolTip(tip)
+        b.updateGeometry()
+
+    def _update_reference_ui(self):
+        self._set_pin_button(self.reference is not None)
+        self._fit_plot_header()
 
     def _fill_intervals(self):
         if self.curve is None:
@@ -892,51 +1286,63 @@ class MainWindow(QMainWindow):
             pairs.sort(key=lambda p: p[1])
         else:
             pairs.sort(key=lambda p: p[0])
-        rows = [(f"{x:.4f}",
+        rows = [(format_ratio(x, fixed=True),
                  f"{ratio_to_cents(x):.0f}\u00a2  \u00b7  {ratio_to_interval_name(x)}",
                  float(y), float(x))
                 for x, y in pairs]
-        self.list_intervals.setRows(rows, "No consonant minima found")
+        self._set_rows(self.list_intervals, rows, "No consonant minima found")
 
-    def _visible_triads(self, limit=10):
+    def _set_rows(self, view, rows, empty):
+        """Fill a result list; live updates refresh it a few times a second, not every
+        frame, as nobody reads a list that fast and each repaint costs time."""
+        if self._dragging:
+            self._pending_rows[view] = (rows, empty)
+            if not self._rows_timer.isActive():
+                self._rows_timer.start()
+            return
+        self._pending_rows.pop(view, None)
+        view.setRows(rows, empty)
+
+    def _flush_rows(self):
+        pending, self._pending_rows = self._pending_rows, {}
+        for view, (rows, empty) in pending.items():
+            view.setRows(rows, empty)
+
+    def _visible_triads(self):
         """Best triads for display, optionally restricted to within one octave."""
-        bx = self.data["tri_x"]
-        cy = self.data["tri_y"]
-        dz = self.data["tri_z"]
-        if self.triad_seg.currentIndex() == 0:
-            # 20-cent guard: anything nearer than this just reads as an octave.
-            octave = 2.0 * 2 ** (-20 / 1200)
-            keep = (bx < octave) & (cy < octave)
-            bx, cy, dz = bx[keep], cy[keep], dz[keep]
-        order = np.argsort(dz)[:limit]
-        return bx[order], cy[order], dz[order]
+        d = self.data
+        return best_triads(d["tri_x"], d["tri_y"], d["tri_z"],
+                           self.triad_seg.currentIndex() == 0)
 
     def _refresh_triads(self, animate=False):
         if self.data is None:
             return
         tx, ty, tz = self._visible_triads()
         d = self.data
-        self._view3d = (d["x_3d"], d["y_3d"], d["z_3d"], tx, ty, tz)
+        self._view3d = (d["x_3d"], d["y_3d"], d["z_3d"], tx, ty, tz, d.get("levels"),
+                        d.get("reference_id") is not None)
         self._dirty = {1, 2}
         self._ensure_view(self.stack.currentIndex(), animate=animate)
-        self._set_bar_levels(d["z_3d"])
+        self._set_bar_levels(d["z_3d"], d.get("levels"))
         rows = [(f"1.000 : {bx:.3f} : {cy:.3f}",
                  f"{ratio_to_interval_name(bx)}  \u00b7  {ratio_to_interval_name(cy)}",
                  float(dz), (float(bx), float(cy)))
                 for bx, cy, dz in zip(tx, ty, tz)]
-        self.list_triads.setRows(rows, "No consonant triads found")
+        self._set_rows(self.list_triads, rows, "No consonant triads found")
 
     def _ensure_view(self, index, animate=False):
         """Bring a 3D view up to date; hidden ones wait until they're shown."""
         if index not in self._dirty or self._view3d is None:
             return
         self._dirty.discard(index)
-        x, y, z, tx, ty, tz = self._view3d
+        x, y, z, tx, ty, tz, levels, vs_reference = self._view3d
         if index == 1:
+            self._show_reference_surface(float(x[-1]))
             self.surface_view.setData(x, y, z, tx, ty, tz, animate=animate,
-                                      coarse=self._dragging)
+                                      coarse=self._dragging, levels=levels,
+                                      vs_reference=vs_reference)
         elif index == 2:
-            self.heatmap_view.setData(x, y, z, tx, ty, tz)
+            self.heatmap_view.setData(x, y, z, tx, ty, tz, levels=levels)
             self.heatmap_view.setContours(self._contours)
 
     def _highlight_triad(self, bc):
@@ -951,27 +1357,23 @@ class MainWindow(QMainWindow):
         *ref* is their fundamental; by default the one in the sidebar.
         """
         ref = self.ref_freq if ref is None else ref
+        samples = synthesize_multi(voices, ref, **self._play_style())
         self._last_sound = (voices, label, letters, marker, ref)
         self._overtone_ref = ref
         self._shown_overtones = [(letters[i], spec, ratio)
                                  for i, (spec, ratio) in enumerate(voices)]
         matches = self._show_overtones(animate=True)
-        if self.engine.play(synthesize_multi(voices, ref, **self._play_style())):
+        if self.engine.play(samples):
             self._set_sounding(marker)
         return matches
 
-    def _play_chord(self, chord, style=None):
-        """Play a chord from the chord lists; *style* also becomes the playback style."""
-        if style is not None:
-            index = list(PLAY_STYLES).index(style)
-            if index != self.style_seg.currentIndex():
-                self.style_seg.setCurrentIndex(index)
-                self._on_style_changed(index)
+    def _play_chord(self, chord):
+        """Play a chord from the chord lists in the current playback style."""
         ratios = chord_ratios(chord)
         voices = list(zip(chord["spectra"], ratios))
         ref = chord["ref"]
-        matches = self._sound(voices, f"chord_{chord['name']}", marker=("chord", chord.get("_id")),
-                              ref=ref)
+        matches = self._sound(voices, f"chord_{chord['name']}",
+                              marker=("chord", chord.get("_id")), ref=ref)
         rel = [r / ratios[0] for r in ratios]
         d = chord.get("_diss")
         if len(rel) == 1:
@@ -980,19 +1382,42 @@ class MainWindow(QMainWindow):
             self.detail.show_interval(rel[1], d, matches)
         else:
             self.detail.show_triad(rel[1], rel[2], d, matches)
-        played = list(PLAY_STYLES)[self.style_seg.currentIndex()]
+        played = style_name(self._play_style()["style"])
         self._status(f"\u201c{chord['name']}\u201d \u00b7 {played} \u00b7 "
                      f"{note_text(ref)} ({format_hz(ref)} Hz)", "GREEN")
 
     def _on_style_changed(self, index):
         if index == self._style_index:
             return
-        self._style_lengths[self._style_index] = self.f_duration.text()
+        if not self._custom_sound:
+            self._style_lengths[self._style_index] = self.f_duration.text()
+            self.f_duration.edit.setText(self._style_lengths[index])
         self._style_index = index
-        self.f_duration.edit.setText(self._style_lengths[index])
+
+    def _on_sound_changed(self):
+        """A custom envelope replaces the playback style, and the WAV length follows its
+        click length; turning it off brings back the style and its own length."""
+        envelope = self.sound_controls.envelope()
+        custom = envelope is not None
+        if custom and not self._custom_sound:
+            self._style_lengths[self._style_index] = self.f_duration.text()
+        if custom:
+            self.f_duration.edit.setText(f"{envelope.length:g}")
+        elif self._custom_sound:
+            self.f_duration.edit.setText(self._style_lengths[self._style_index])
+        self._custom_sound = custom
+        self.style_seg.setEnabled(not custom)
+        dim = self.style_seg.graphicsEffect()
+        if dim is None:
+            dim = QGraphicsOpacityEffect(self.style_seg)
+            self.style_seg.setGraphicsEffect(dim)
+        dim.setOpacity(0.45 if custom else 1.0)
+        dim.setEnabled(custom)
 
     def _play_style(self):
-        return dict(style=list(PLAY_STYLES)[self.style_seg.currentIndex()],
+        style = self.sound_controls.envelope()
+        return dict(style=style if style is not None
+                    else list(PLAY_STYLES)[self.style_seg.currentIndex()],
                     arpeggio=self.arpeggio.isChecked())
 
     def _show_overtones(self, animate=False):
@@ -1001,7 +1426,8 @@ class MainWindow(QMainWindow):
             return 0
         matches = self.overtone_view.setVoices(shown, self._overtone_ref, animate=animate)
         dots = "  ".join(f"<span style='color:{VOICE_COLORS[l]}'>\u25cf</span> "
-                         f"{l} {ratio:.3f}" for l, _, ratio in shown)
+                         f"{l} {html.escape(format_ratio(ratio, fixed=True))}"
+                         for l, _, ratio in shown)
         key = (f"  \u00b7  <span style='color:{theme.TEXT}'>\u25ef</span> shared"
                if len(shown) > 1 else "")
         self.overtone_legend.setText(dots + key)
@@ -1057,16 +1483,27 @@ class MainWindow(QMainWindow):
             return None
         return specs
 
+    @staticmethod
+    def _interval_text(r, d):
+        """Voices A + B at ratio *r* for the status line, with their dissonance *d* if known."""
+        tail = f" \u00b7 diss {d:.3f}" if d is not None else ""
+        return f"A 1.000 + B {format_ratio(r, fixed=True)}  ({ratio_to_interval_name(r)}){tail}"
+
+    @staticmethod
+    def _triad_text(rb, rc, d):
+        """Voices A + B + C at ratios *rb*, *rc* for the status line, with *d* if known."""
+        tail = f" \u00b7 diss {d:.3f}" if d is not None else ""
+        return (f"A 1.000 + B {format_ratio(rb, fixed=True)} + "
+                f"C {format_ratio(rc, fixed=True)}{tail}")
+
     def _play_interval_ratio(self, ratio):
         specs = self._voice_specs(2)
         if specs is None:
             return
         spec_a, spec_b = specs
         d = self._diss_at_ratio(ratio)
-        tail = f" \u00b7 diss {d:.3f}" if d is not None else ""
-        self._status(f"A 1.000 + B {ratio:.4f}  ({ratio_to_interval_name(ratio)}){tail}",
-                     "GREEN")
-        matches = self._sound([(spec_a, 1.0), (spec_b, ratio)], f"interval_{ratio:.4f}",
+        self._status(self._interval_text(ratio, d), "GREEN")
+        matches = self._sound([(spec_a, 1.0), (spec_b, ratio)], f"interval_{ratio:.3f}",
                               marker=("interval", ratio))
         self.detail.show_interval(ratio, d, matches)
         self.list_intervals.selectPayload(float(ratio))
@@ -1077,8 +1514,7 @@ class MainWindow(QMainWindow):
             return
         spec_a, spec_b, spec_c = specs
         d = self._diss_at_triad(rb, rc)
-        tail = f" \u00b7 diss {d:.3f}" if d is not None else ""
-        self._status(f"A 1.000 + B {rb:.3f} + C {rc:.3f}{tail}", "GREEN")
+        self._status(self._triad_text(rb, rc, d), "GREEN")
         matches = self._sound([(spec_a, 1.0), (spec_b, rb), (spec_c, rc)],
                               f"triad_{rb:.3f}_{rc:.3f}", marker=("triad", rb, rc))
         self.detail.show_triad(rb, rc, d, matches)
@@ -1101,12 +1537,13 @@ class MainWindow(QMainWindow):
         ratio = self._manual_ratio(self.f_note, "Note")
         if ratio is None or not self._read_settings():
             return
-        spec_a, err = self.card_a.parsed()
+        spec_a = self.card_a.get_spectrum()
         if spec_a is None:
             self._status("Voice A has invalid input", "RED", "input-error")
             return
-        self._status(f"A {ratio:.4f} alone  ({ratio_to_interval_name(ratio)})", "GREEN")
-        self._sound([(spec_a, ratio)], f"note_{ratio:.4f}")
+        self._status(f"A {format_ratio(ratio, fixed=True)} alone  "
+                     f"({ratio_to_interval_name(ratio)})", "GREEN")
+        self._sound([(spec_a, ratio)], f"note_{ratio:.3f}")
         self.detail.show_note(ratio)
 
     def _play_manual_triad(self):
@@ -1132,24 +1569,15 @@ class MainWindow(QMainWindow):
 
     # ── fundamental (piano picker) ─────────────────────────────────────────
 
-    def _field_freq(self):
-        """The fundamental typed in the field, or None if it isn't a valid frequency."""
-        try:
-            f = float(self.f_ref.text())
-        except ValueError:
-            return None
-        return f if math.isfinite(f) and f > 0 else None
-
     def _update_note_button(self):
-        f = self._field_freq()
+        f = parse_hz(self.f_ref.text())
         self.btn_note.setText(note_text(f) if f is not None else "Piano")
+        if f is not None and hasattr(self, "scale_player"):
+            self.scale_player.set_fundamental(f)
 
     def _open_piano(self):
-        top_left = self.f_ref.mapToGlobal(QPoint(0, 0))
-        bottom_right = self.btn_note.mapToGlobal(QPoint(self.btn_note.width() - 1,
-                                                        self.btn_note.height() - 1))
-        self._popup_piano("main", QRect(top_left, bottom_right),
-                          self._field_freq() or self.ref_freq)
+        self._popup_piano("main", global_rect(self.f_ref, self.btn_note),
+                          parse_hz(self.f_ref.text()) or self.ref_freq)
 
     def _popup_piano(self, target, anchor, freq):
         """Open the piano for the sidebar ("main") or the chord editor ("chords")."""
@@ -1168,6 +1596,10 @@ class MainWindow(QMainWindow):
             self.chords_page.setFundamental(freq)
             self.chords_page.preview()
             return
+        self.f_ref.edit.setText(format_hz(freq))
+        self._play_fundamental()
+
+    def _on_midi_fundamental(self, freq):
         self.f_ref.edit.setText(format_hz(freq))
         self._play_fundamental()
 
@@ -1190,8 +1622,18 @@ class MainWindow(QMainWindow):
     def _current_card(self):
         return self._cards()[self.voice_stack.currentIndex()]
 
+    def _refuse_locked(self, card):
+        """True, after saying why, while a sweep keeps voice *card* from being edited."""
+        if not card.is_locked():
+            return False
+        self._status(f"Voice {card.letter} is being swept \u2014 press \u25a0 on the sweep "
+                     f"bar to stop it and edit the voice", "MUTED")
+        return True
+
     def _history_step(self, step):
         card = self._current_card()
+        if self._refuse_locked(card):
+            return
         if card.undo() if step < 0 else card.redo():
             self._status(f"{'Undid' if step < 0 else 'Redid'} a change to voice {card.letter}",
                          "BLUE")
@@ -1212,11 +1654,8 @@ class MainWindow(QMainWindow):
         kind, _ = card._kind()
         base = card.combo.currentText() if kind == "preset" else f"Voice {card.letter}"
         suggestion = current or self._unique_preset_name(f"My {base}")
-        top_left = card.combo.mapToGlobal(QPoint(0, 0))
-        bottom_right = card.btn_save.mapToGlobal(QPoint(card.btn_save.width() - 1,
-                                                        card.btn_save.height() - 1))
-        self.preset_pop.popup(QRect(top_left, bottom_right), self.presets, card.letter,
-                              current, suggestion)
+        self.preset_pop.popup(global_rect(card.combo, card.btn_save), self.presets,
+                              card.letter, current, suggestion)
 
     def _unique_preset_name(self, base):
         names = set(self.presets.names())
@@ -1260,6 +1699,47 @@ class MainWindow(QMainWindow):
         self._status(f"Deleted preset \u201c{name}\u201d", "BLUE")
         self._notify(f"Deleted preset \u201c{name}\u201d", "info", ("Undo", restore))
 
+    def _open_recording(self, card):
+        """Choose an audio file, then pick partials for *card* from its spectrum."""
+        if self._refuse_locked(card):
+            return
+        folder = self._recording_dir
+        if folder is None:
+            samples = Path(__file__).resolve().parent.parent / "samples"
+            folder = str(samples) if samples.is_dir() else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Overtone Extraction \u2014 voice {card.letter}", folder, FILE_FILTER)
+        if not path:
+            return
+        self._recording_dir = str(Path(path).parent)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            rec = load_recording(path)
+        except RecordingError as exc:
+            self._notify(str(exc), "error")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        dialog = RecordingDialog(rec, card.letter, card.color, self.engine, parent=self,
+                                 envelope=self.sound_controls.envelope())
+        style_title_bar(dialog)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            ratios, amps = dialog.partials()
+            hz = dialog.reference_hz() if dialog.set_fundamental() else None
+        finally:
+            dialog.deleteLater()
+        if not ratios or not card.set_partials(ratios, amps):
+            return
+        if hz is not None:
+            self.f_ref.edit.setText(format_hz(hz))
+        self._label_voice_tabs()
+        said = f"Voice {card.letter}: {len(ratios)} partials from {rec.name}"
+        if hz is not None:
+            said += f", fundamental {format_hz(hz)} Hz"
+        self._status(said, "GREEN")
+
     # ── glide (press and drag on the curve or heatmap) ─────────────────────
 
     def _glide_begin(self, kind, *ratios):
@@ -1268,9 +1748,12 @@ class MainWindow(QMainWindow):
             return
         letters = "ABC"[:len(specs)]
         values = [1.0, *ratios]
-        if not self.engine.glide_begin(list(zip(specs, values)), self.ref_freq):
+        handle = self.engine.glide_begin(list(zip(specs, values)), self.ref_freq,
+                                         envelope=self.sound_controls.envelope())
+        if handle is None:
             return
-        self._glide = dict(kind=kind, specs=specs, letters=letters, values=values)
+        self._glide = dict(kind=kind, specs=specs, letters=letters, values=values,
+                           handle=handle)
         self._glide_ui()
 
     def _glide_move(self, *ratios):
@@ -1292,7 +1775,7 @@ class MainWindow(QMainWindow):
         voices = list(zip(g["specs"], g["values"]))
         if g["kind"] == "interval":
             r = g["values"][1]
-            label, marker = f"interval_{r:.4f}", ("interval", r)
+            label, marker = f"interval_{r:.3f}", ("interval", r)
         else:
             rb, rc = g["values"][1:]
             label, marker = f"triad_{rb:.3f}_{rc:.3f}", ("triad", rb, rc)
@@ -1312,20 +1795,324 @@ class MainWindow(QMainWindow):
         if g["kind"] == "interval":
             r = vals[1]
             d = self._diss_at_ratio(r)
-            tail = f" \u00b7 diss {d:.3f}" if d is not None else ""
-            self._status(f"{verb}  A 1.000 + B {r:.4f}  ({ratio_to_interval_name(r)}){tail}",
-                         "GREEN")
+            self._status(f"{verb}  {self._interval_text(r, d)}", "GREEN")
             self._set_sounding(("interval", r))
             self.detail.show_interval(r, d, matches)
         else:
             rb, rc = vals[1], vals[2]
             d = self._diss_at_triad(rb, rc)
-            tail = f" \u00b7 diss {d:.3f}" if d is not None else ""
-            self._status(f"{verb}  A 1.000 + B {rb:.3f} + C {rc:.3f}{tail}", "GREEN")
+            self._status(f"{verb}  {self._triad_text(rb, rc, d)}", "GREEN")
             self._set_sounding(("triad", rb, rc))
             self.detail.show_triad(rb, rc, d, matches)
 
+    # ── scale overlay ──────────────────────────────────────────────────────
+
+    def _on_scale_button(self):
+        """Turn the overlay off, or back on with the last scale shown (12-TET at first, or
+        when that saved scale is gone)."""
+        pop = self.scale_pop
+        if self.scale is not None:
+            pop.set_state(dict(pop.state(), key="off"))
+        else:
+            pop.set_state(self._scale_last or dict(pop.state(), key="12", major=False))
+            if self.scale is None:
+                pop.set_state(dict(pop.state(), key="12", major=False))
+        self.btn_scale.setChecked(self.scale is not None)
+
+    def _on_scale_menu(self):
+        if self.scale_pop.isVisible():
+            self.scale_pop.dismiss()
+        else:
+            self.scale_pop.popup(global_rect(self.btn_scale).united(
+                global_rect(self.btn_scale_menu)))
+
+    def _on_scale_changed(self, scale):
+        self.scale = scale
+        key = self.scale_pop.state()["key"]
+        self.scale_player.set_scale(
+            self.scale_pop.playback_scale() if scale is not None else None,
+            mode="tet" if key in ("12", "ntet") else "ratio",
+            chromatic=key in ("12", "just"),
+            finite=key == "custom" or key.startswith("user:"))
+        self._resize_settings_window()
+        if scale is not None:
+            self._scale_last = self.scale_pop.state()
+        self.curve_view.setScale(scale)
+        self.btn_scale.setChecked(scale is not None)
+        self.btn_scale.setIconName("ph.music-notes-fill" if scale is not None else "ph.music-notes")
+
+    def _scale_sound_source(self):
+        if not self._read_settings():
+            return None
+        card = self._current_card()
+        spec, err = card.parsed()
+        if spec is None:
+            self._notify(f"Voice {card.letter}: {err}", "error")
+            return None
+        self._set_sounding(None)
+        return spec, self.ref_freq, self._play_style()["style"]
+
+    def _toggle_scale_degree(self, ratio):
+        """Ctrl-click on the curve: add *ratio* to the custom scale, or remove it. The
+        scale being edited starts from the one shown, or from nothing when it is off."""
+        degrees = self.scale.degrees if self.scale else ()
+        try:
+            degrees = toggle_degree(degrees, ratio)
+        except ValueError as exc:
+            self._notify(str(exc), "error")
+            return
+        self.scale_pop.set_degrees(degrees)
+
+    # ── sweep (a partial or the fundamental moving over time) ──────────────
+
+    def _on_sweep_button(self):
+        self._open_sweep_settings(self.btn_sweep)
+
+    def _show_sweep(self, on):
+        """Open or close the sweep bar; closing stops the sweep and restores the voice or
+        the fundamental."""
+        if not on:
+            self.sweep_pop.dismiss()
+            self.sweeper.stop()
+        if on == self._sweep_open:
+            return
+        self._sweep_open = on
+        visible = on and self.stack.currentIndex() < 3
+        crossfade(self.plot_card, lambda: self.sweep_bar.setVisible(visible), 200)
+
+    def _open_sweep_settings(self, anchor):
+        if self.sweep_pop.isVisible():
+            self.sweep_pop.dismiss()
+            return
+        self.sweep_pop.setSpectra([card.get_spectrum() for card in self._cards()])
+        self.sweep_pop.setFundamental(self._fundamental_target.resting())
+        self.sweep_pop.popup(global_rect(anchor))
+
+    def _on_sweep_settings(self):
+        pop, sw = self.sweep_pop, self.sweeper
+        sw.setLoop(pop.loop.isChecked())
+        if pop.sound.isChecked() != self._sweep_sound:
+            self._sweep_sound = pop.sound.isChecked()
+            self._sweep_sound_update()
+        if pop.shared.isChecked() != self._sweep_shared:
+            self._sweep_shared = pop.shared.isChecked()
+            if sw.engaged:
+                self._debounce.start(0)
+        sweep = pop.sweep()
+        if sweep is not None and sweep != sw.sweep:
+            sw.setSweep(sweep)
+        self._update_sweep_bar()
+
+    def _sweep_play(self):
+        sw = self.sweeper
+        if sw.playing:
+            sw.pause()
+            return
+        if self.sweep_pop.sweep() is None:
+            self._status("The sweep settings need fixing first", "RED", "input-error")
+            return
+        engaging = not sw.engaged
+        if not sw.play():
+            s = sw.sweep
+            if s.fundamental:
+                self._status("Fix FUNDAMENTAL Hz to sweep it: the fundamental must be above "
+                             "0 Hz", "RED", "input-error")
+            else:
+                self._status(f"Voice {s.letter} has no partial #{s.partial + 1}, or its "
+                             f"spectrum is invalid", "RED", "input-error")
+            return
+        # Only a sweep that starts opens its bar; the settings menu alone never does.
+        if not self._sweep_open:
+            self._show_sweep(True)
+        if engaging and not sw.sweep.fundamental:
+            self._show_voice(sw.sweep.voice)
+
+    def _show_voice(self, index):
+        """Bring voice *index*'s card to the front of the sidebar."""
+        if self.voice_stack.currentIndex() != index:
+            self.voice_seg.setCurrentIndex(index)
+            crossfade(self.voice_stack, lambda: self.voice_stack.setCurrentIndex(index), 170)
+
+    def _sweep_scrub_start(self):
+        self.sweeper.beginScrub()
+        self._sweep_sound_update()
+
+    def _sweep_scrub_end(self):
+        self.sweeper.endScrub()
+        self._sweep_sound_update()
+
+    def _on_sweep_state(self):
+        sw = self.sweeper
+        self._update_sweep_bar()
+        self._sweep_sound_update()
+        if sw.engaged:
+            self._say_sweep()
+            return
+        if self._sweep_said is not None:
+            if sw.sweep.fundamental:
+                self._status(f"Sweep stopped \u2014 the fundamental is back at "
+                             f"{format_hz(self.ref_freq)} Hz", "BLUE")
+            else:
+                self._status(f"Sweep stopped \u2014 voice {sw.sweep.letter} is back as it was",
+                             "BLUE")
+        self._sweep_said = None
+        self._sweep_overtones(force=True)
+
+    def _on_sweep_moved(self):
+        self._update_sweep_bar()
+        if self.sweeper.engaged:
+            self._say_sweep()
+            self._sweep_sound_update()
+            self._sweep_overtones()
+
+    def _say_sweep(self):
+        sw = self.sweeper
+        s = sw.sweep
+        verb = "Sweeping" if sw.playing else "Sweep paused:"
+        text = (f"{verb} {s.describe()} {s.value_text(sw.value)}  \u00b7  "
+                f"{sw.t:.1f} / {s.duration:.1f} s")
+        if text != self._sweep_said:
+            self._sweep_said = text
+            self._status(text, "GREEN" if sw.playing else "BLUE")
+
+    def _update_sweep_bar(self):
+        sw = self.sweeper
+        self.sweep_bar.setState(sw.playing, sw.engaged)
+        self.sweep_bar.setPosition(sw.t, sw.sweep.duration)
+        self.sweep_bar.setValueText(sw.sweep, sw.value if sw.engaged else None)
+
+    def _sweep_affected(self, target):
+        """Which voices a sweep of voice *target* moves: that voice and any that mirror it,
+        directly or through another mirror."""
+        cards = self._cards()
+        out = []
+        for card in cards:
+            hit = False
+            for _ in cards:
+                if card is cards[target]:
+                    hit = True
+                    break
+                card = card.source_card()
+                if card is None:
+                    break
+            out.append(hit)
+        return tuple(out)
+
+    def _sweep_job(self, spectra):
+        """The sweep's part of an analysis request. Its key changes with anything but the
+        moving value, which tells the worker when to work out the sweep's scale again."""
+        sw = self.sweeper.sweep
+        affected = self._sweep_affected(sw.voice)
+        still = apply_value(spectra, affected, sw, 0.0)
+        # A fundamental sweep moves the fundamental itself, so it's no part of the key.
+        ref = None if sw.fundamental else self.ref_freq
+        key = (sw, affected, self._sweep_shared, ref, self.max_interval,
+               self.step_3d, tuple((tuple(s["freq"]), tuple(s["amp"])) for s in still))
+        return dict(key=key, sweep=sw, affected=affected, shared=self._sweep_shared)
+
+    def _sweep_setup(self):
+        """A snapshot of the voices and settings for a figure editor's own sweep, which
+        never touches the live voices or sweep: (SweepSetup, None), or (None, why not)."""
+        values, problems = self._settings_values()
+        if problems:
+            return None, problems[0]
+        specs = [card.get_spectrum() for card in self._cards()]
+        bad = [letter for letter, s in zip("ABC", specs) if s is None]
+        if bad:
+            return None, f"Voice {', '.join(bad)} has an invalid spectrum"
+        return SweepSetup(specs, [self._sweep_affected(v) for v in range(3)], values["ref"],
+                          values["max"], values["step"],
+                          within_octave=self.triad_seg.currentIndex() == 0,
+                          reference=self.reference), None
+
+    def _sweep_voices(self, value=None):
+        """What a sweep sounds: the last sound played from the voices, with their spectra
+        as they are now, or else the swept voice (voice A for the fundamental) alone.
+        *value* sets the swept partial."""
+        last = self._last_sound
+        if last is not None and not (last[3] and last[3][0] == "chord"):
+            voices, _, letters, _, _ = last
+            index = ["ABC".index(letter) for letter in letters[:len(voices)]]
+            ratios = [r for _, r in voices]
+        else:
+            s = self.sweeper.sweep
+            index, ratios = [0 if s.fundamental else s.voice], [1.0]
+        cards = self._cards()
+        specs = [cards[i].get_spectrum() for i in index]
+        if any(s is None for s in specs):
+            return None
+        if value is not None:
+            sw = self.sweeper.sweep
+            affected = self._sweep_affected(sw.voice)
+            specs = apply_value(specs, [affected[i] for i in index], sw, value)
+        return list(zip(specs, ratios))
+
+    def _sweep_sound_update(self):
+        """Keep a held sound following the sweep while it plays or is scrubbed."""
+        sw = self.sweeper
+        if not (self._sweep_sound and sw.engaged and (sw.playing or sw.scrubbing)):
+            self._release_sweep_sound()
+            return
+        g = self._glide
+        if g is not None:
+            # A glide on the plots is sounding: its notes follow the sweep too.
+            cards = self._cards()
+            specs = [cards["ABC".index(letter)].get_spectrum() for letter in g["letters"]]
+            if all(s is not None for s in specs):
+                g["specs"] = specs
+                self.engine.glide_spectra(g["handle"], list(zip(specs, g["values"])))
+            if sw.sweep.fundamental:
+                self.engine.glide_ref(g["handle"], self.ref_freq)
+            return
+        voices = self._sweep_voices()
+        if voices is None:
+            return
+        # A sound played meanwhile ends the held one; it starts again on the new notes.
+        if (self._sweep_glide is not None
+                and self.engine.glide_spectra(self._sweep_glide, voices)):
+            if sw.sweep.fundamental:
+                self.engine.glide_ref(self._sweep_glide, self.ref_freq)
+            return
+        s = sw.sweep
+        loudest = [v for v in (self._sweep_voices(s.start), self._sweep_voices(s.end)) if v]
+        self._sweep_glide = self.engine.glide_begin(voices, self.ref_freq, loudest,
+                                                    envelope=self.sound_controls.envelope())
+
+    def _release_sweep_sound(self):
+        if self._sweep_glide is not None:
+            self.engine.glide_release(self._sweep_glide)
+            self._sweep_glide = None
+
+    def _sweep_overtones(self, force=False):
+        """Keep the overtone view on the voices as the sweep moves them (or their
+        fundamental), 20 times a second."""
+        now = time.monotonic()
+        if not force and now - self._sweep_overtones_at < 0.05:
+            return
+        self._sweep_overtones_at = now
+        last = self._last_sound
+        if not self._shown_overtones or last is None or (last[3] and last[3][0] == "chord"):
+            return
+        sw = self.sweeper
+        if sw.sweep.fundamental:
+            # Back at the last sound's own fundamental once the sweep stops.
+            self._overtone_ref = self.ref_freq if sw.engaged else last[4]
+        cards = self._cards()
+        shown = []
+        for letter, spec, ratio in self._shown_overtones:
+            current = cards["ABC".index(letter)].get_spectrum()
+            shown.append((letter, current if current is not None else spec, ratio))
+        self._shown_overtones = shown
+        self._show_overtones()
+
     # ── volume and theme ───────────────────────────────────────────────────
+
+    def _stop_audio(self):
+        self.scale_player.stop_all()
+        # A sounding sweep would start its sound again at once, so it pauses too.
+        if self._sweep_glide is not None and self.sweeper.playing:
+            self.sweeper.pause()
+        self.engine.stop()
 
     def _on_volume(self, value):
         self.engine.set_volume((value / 100.0) ** 2)
@@ -1345,11 +2132,21 @@ class MainWindow(QMainWindow):
         target = PAPER_PALETTE if is_dark() else DARK_PALETTE
 
         def change():
-            apply_app_theme(QApplication.instance(), target)
-            self._restyle()
+            windows = [w for w in QApplication.topLevelWidgets() if w.updatesEnabled()]
+            for window in windows:
+                window.setUpdatesEnabled(False)
+            try:
+                with self.scale_player.keys_suspended():
+                    apply_app_theme(QApplication.instance(), target)
+                self._restyle()
+                style_title_bar(self)
+                if self.settings_window.isVisible():
+                    style_title_bar(self.settings_window)
+            finally:
+                for window in windows:
+                    window.setUpdatesEnabled(True)
 
-        crossfade(self.centralWidget(), change, 360)
-        style_title_bar(self)
+        crossfade(self.centralWidget(), change, 200)
 
     def _restyle(self):
         """Re-read the active palette everywhere it was baked in at build time."""
@@ -1361,15 +2158,16 @@ class MainWindow(QMainWindow):
         self.surface_bar.apply_palette()
         self.heatmap_bar.apply_palette()
         self.overtone_view.apply_palette()
+        self.sweep_pop.apply_palette()
+        self._update_sweep_bar()
         self._show_overtones()
         self._set_dot(self._dot_role)
+        self._update_reference_ui()
         self._label_voice_tabs()
         self._refresh_chrome_icons()
         self.detail.refresh()
-        if self.curve is not None:
-            self._fill_intervals()
-        if self.data is not None:
-            self._refresh_triads()
+        self._fill_intervals()
+        self._refresh_triads()
         for w in QApplication.allWidgets():
             w.update()
 
@@ -1380,6 +2178,10 @@ class MainWindow(QMainWindow):
             self._status("Nothing to export yet \u2014 wait for the analysis to finish", "RED",
                          "input-error")
             return
+        if self.data.get("reference_id") != self._reference_id():
+            self._status("The analysis is still catching up with the pinned reference — "
+                         "try again in a moment", "RED", "input-error")
+            return
         index = self.stack.currentIndex()
         kind = self.VIEW_NAMES[index]
         if kind == "surface" and not HAS_GL:
@@ -1388,6 +2190,9 @@ class MainWindow(QMainWindow):
         st = dict(SURFACE_DEFAULTS) if kind == "surface" else {
             **FIGURE_COMMON, **FIGURE_DEFAULTS[kind]}
         st.update(self._fig_state.get(kind, {}))
+        st = relabel_for_reference(
+            st, {"curve": ("ylabel",), "heatmap": ("cbar",), "surface": ("zlabel", "cbar")}[kind],
+            self.reference is not None)
         data = self.data
         if kind == "curve":
             r = data["ratios_2d"]
@@ -1397,12 +2202,26 @@ class MainWindow(QMainWindow):
             st["ymax"] = 0.0
         else:
             data = dict(data, tri_vis=self._visible_triads())
+            if self.reference is not None and kind == "surface":
+                data = fit_surface_height(data)
         if kind == "surface":
             cam = self.surface_view.cameraParams()
             st.update(azimuth=float(cam["azimuth"]), elevation=float(cam["elevation"]),
                       distance=float(cam["distance"]), shading=self.surface_view.lit)
 
+        if kind == "curve" and self.scale:
+            st["scale_overlay"] = True      # the editor starts from the scale shown here
         self.curve_view.hideCrosshair()
+        # The editor starts from the app's sweep settings and timeline position, but
+        # the preview uses the current analysis until a frame is selected.
+        setup, problem = self._sweep_setup()
+        for key, value in ANIMATION_DEFAULTS.items():
+            st.setdefault(key, value)
+        sw = self.sweeper
+        st["anim_caption"] = sw.sweep.caption()
+        anim = dict(sweep_setup=setup, sweep_problem=problem, sweep=sw.sweep,
+                    shared=self._sweep_shared,
+                    at=sw.t if self._sweep_open and sw.engaged else 0.0)
         if kind == "surface":
             if self._surface_renderer is None:
                 QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1410,20 +2229,34 @@ class MainWindow(QMainWindow):
                     self._surface_renderer = SurfaceRenderer(data)
                 finally:
                     QApplication.restoreOverrideCursor()
-            self._surface_renderer.data = data
-            editor = SurfaceEditor(self._surface_renderer, data, st, parent=self)
+            self._surface_renderer.set_data(data)
+            editor = SurfaceEditor(self._surface_renderer, data, st, parent=self, **anim)
+            self._export_renderer = self._surface_renderer
         else:
-            editor = FigureEditor(kind, data, st, parent=self)
+            if kind == "curve":
+                anim.update(scales=self.scales, scale_state=self.scale_pop.state())
+            editor = FigureEditor(kind, data, st, parent=self, **anim)
         style_title_bar(editor)
-        editor.exec()
-        # Text and style carry over to the next figure; ranges, camera and shading follow the view.
-        skip = ("xmin", "xmax", "ymax", "shading") + SURFACE_CAMERA_KEYS
+        try:
+            editor.exec()
+        finally:
+            leased, self._export_renderer = self._export_renderer, None
+            if leased is not None and leased is not self._surface_renderer:
+                leased.close()      # a newer analysis dropped it while the editor was open
+        # Text and style carry over to the next figure; ranges, camera and shading follow the
+        # view, and the caption and label picks follow the data.
+        skip = ("xmin", "xmax", "ymax", "shading", "anim_caption", "label_off",
+                "label_on", "scale_degrees") + SURFACE_CAMERA_KEYS
         self._fig_state[kind] = {k: v for k, v in editor.state.items() if k not in skip}
+        self._figure_saved(editor)
+
+    def _figure_saved(self, editor):
         path = editor.saved_path
         editor.deleteLater()
         if path:
-            self._status(f"Figure saved to {Path(path).name}", "GREEN")
-            self._notify(f"Figure saved to {Path(path).name}", "ok",
+            what = "Animation" if Path(path).suffix.lower() in (".gif", ".mp4") else "Figure"
+            self._status(f"{what} saved to {Path(path).name}", "GREEN")
+            self._notify(f"{what} saved to {Path(path).name}", "ok",
                          ("Show in folder", lambda: reveal_in_folder(path)))
 
     def _export_wav(self):
@@ -1459,6 +2292,29 @@ class MainWindow(QMainWindow):
         self._status(message, "GREEN")
         self._notify(message, "ok", ("Show in folder", lambda: reveal_in_folder(path)))
 
+    def _export_scala(self, scale):
+        fundamental = parse_hz(self.f_ref.text())
+        if fundamental is None:
+            self._notify("Set a valid FUNDAMENTAL Hz to export the keyboard mapping", "error")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Scala scale and keyboard mapping",
+            safe_filename(scale.name) + ".scl", "Scala scale (*.scl)")
+        if not path:
+            return
+        if not path.lower().endswith(".scl"):
+            path += ".scl"
+        kbm = Path(path).with_suffix(".kbm")
+        try:
+            Path(path).write_text(scala_text(scale), encoding="utf-8")
+            kbm.write_text(kbm_text(scale, fundamental), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            self._notify(f"Could not write the file: {exc}", "error")
+            return
+        message = f"Exported {Path(path).name} and {kbm.name}"
+        self._status(message, "GREEN")
+        self._notify(message, "ok", ("Show in folder", lambda: reveal_in_folder(path)))
+
     # ── lifecycle ──────────────────────────────────────────────────────────
 
     def showEvent(self, event):
@@ -1469,7 +2325,8 @@ class MainWindow(QMainWindow):
             self._piano_warm = True
             QTimer.singleShot(0, self.piano.prewarm)
             QTimer.singleShot(0, self.preset_pop.prewarm)
-            errors = [self.presets.load_error]
+            QTimer.singleShot(0, self.sweep_pop.prewarm)
+            errors = [self.presets.load_error, self.scales.load_error, self.sound_controls.load_error]
             if self.chords_page is not None:
                 QTimer.singleShot(0, self.chords_page.name_pop.prewarm)
                 errors.append(self.chord_store.load_error)
@@ -1499,6 +2356,9 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(3000, done)
 
     def closeEvent(self, event):
+        self.settings_window.close()
+        self.scale_player.shutdown()
+        self.sweeper.release()
         self.engine.close()
         self.worker.shutdown()
         if self.worker.isRunning():  # still compiling on a first launch

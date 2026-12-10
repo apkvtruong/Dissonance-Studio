@@ -7,8 +7,7 @@ import time
 
 import numpy as np
 
-from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QTimer, QVariantAnimation, Qt,
-                            Signal)
+from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QSurfaceFormat, QVector3D, QVector4D
 from PySide6.QtWidgets import QLabel
 
@@ -23,9 +22,52 @@ except Exception:  # pragma: no cover - depends on local OpenGL support
 
 from . import theme
 from .music import ratio_to_interval_name
-from .plots import theme_cmap, to_unit
+from .plots import MarkerMixin, progress_animation, ratio_ticks, theme_cmap, to_unit
 from .theme import diss_color, VOICE_COLORS, with_alpha
-from .widgets import Tween
+
+
+def raw_height_ref(z, levels=None):
+    """Raw dissonance drawn at the full scene height, for the raw surface (the normalized
+    one already spans 0..1): the top of a sweep's fixed *levels*, so every frame shares one
+    height scale, else the surface's own peak. Always positive, so a flat or all-zero
+    surface still has a usable scale."""
+    candidates = [] if levels is None else [levels[1]]
+    candidates.append(np.max(z) if np.size(z) else 0.0)
+    for v in candidates:
+        v = float(v)
+        if math.isfinite(v) and v > 0.0:
+            return v
+    return 1.0
+
+
+def raw_ticks(lo, hi, target=5):
+    """Round values across [lo, hi] at any magnitude (plots.nice_ticks rounds to six decimals,
+    which would flatten a raw surface whose values are far below 1)."""
+    lo, hi = float(lo), float(hi)
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        return []
+    span = hi - lo
+    if span <= 0:
+        return [lo]
+    mag = 10.0 ** math.floor(math.log10(span / target))
+    step = 0.0
+    for m in (1, 2, 2.5, 5, 10):
+        step = m * mag
+        if span / step <= target + 1:
+            break
+    if not step > 0:
+        return [lo]
+    first, last = math.ceil(lo / step - 1e-9), math.floor(hi / step + 1e-9)
+    return [float(f"{k * step:.12g}") for k in range(first, last + 1)]
+
+
+def format_raw(v, digits=5):
+    """A raw dissonance in a few significant digits, so a tiny nonzero value never reads 0."""
+    s = f"{float(v) + 0.0:.{digits}g}"
+    if "e" in s:
+        mantissa, exponent = s.split("e")
+        s = f"{mantissa}e{int(exponent)}"
+    return s
 
 
 if HAS_GL:
@@ -83,13 +125,14 @@ if HAS_GL:
         dx, dy = SURFACE_PAN
         return right * dx + down * dy
 
-    class SurfaceView(gl.GLViewWidget):
+    class SurfaceView(MarkerMixin, gl.GLViewWidget):
         """OpenGL dissonance surface with ray-cast click-to-play and a hover probe."""
 
         picked = Signal(float, float)
         hoveredTriad = Signal(object)
 
         Z_SCALE = 1.1
+        REF_LINES = 24
         SNAP_PX = 12
 
         def __init__(self, parent=None):
@@ -111,22 +154,27 @@ if HAS_GL:
             self.addItem(self._walls)
 
             self._surface = None
+            # The pinned reference surface (faint wireframe) and its data in reference units.
+            self._ref_surface = None
+            self._ref_data = None
+            self._vs_ref = False
             self._dots = None
             self._text = []
             self._press = None
             self._x = self._y = self._z = None
             self._sx = self._sy = None
+            # _zs_raw is the surface in height units (dissonance / _href); _href is 1 unless
+            # the surface is raw, where raw_height_ref maps it back onto the 0..1 scale.
             self._zs = self._zs_raw = None
             self._last_set = 0.0
             self._lo, self._hi = 0.0, 1.0
-            self._cmap = theme_cmap()
+            self._raw, self._href, self._vscale = False, 1.0, 1.0
+            self._wall_key = self.Z_TICKS[1:]
             self.lit = False
-            self._hl = None
-            self._playing = None
             self._hover_pos = None
             self._tri = (np.array([]), np.array([]))
             self._tri_pts = np.zeros((0, 3), dtype=np.float32)
-            self._snap = self._press_snap = None
+            self._press_snap = None
 
             self._marks = {}
             for key, size in (("probe", 10.0), ("hl", 18.0), ("play", 16.0)):
@@ -148,35 +196,19 @@ if HAS_GL:
             self._hover_timer.setInterval(16)
             self._hover_timer.timeout.connect(self._probe)
 
-            self._morph = QVariantAnimation(self)
-            self._morph.setDuration(180)
-            self._morph.setEasingCurve(QEasingCurve.OutCubic)
-            self._morph.setStartValue(0.0)
-            self._morph.setEndValue(1.0)
-            self._morph.valueChanged.connect(self._morph_step)
+            self._morph = progress_animation(self, 180, self._morph_step, QEasingCurve.OutCubic)
             self._morph_from = self._morph_to = None
 
-            self._cam = QVariantAnimation(self)
-            self._cam.setDuration(650)
-            self._cam.setEasingCurve(QEasingCurve.InOutCubic)
-            self._cam.setStartValue(0.0)
-            self._cam.setEndValue(1.0)
-            self._cam.valueChanged.connect(self._cam_step)
+            self._cam = progress_animation(self, 650, self._cam_step, QEasingCurve.InOutCubic)
             self._cam_from = self._cam_to = None
 
-            self._pulse = QVariantAnimation(self)
-            self._pulse.setDuration(1100)
-            self._pulse.setStartValue(0.0)
-            self._pulse.setEndValue(1.0)
-            self._pulse.setLoopCount(-1)
-            self._pulse.valueChanged.connect(self._pulse_step)
-            self._play_alpha = Tween(self, 0.0, 300, self._style_playing)
+            self._init_markers(self.hoveredTriad)
 
             self.setMouseTracking(True)
             self.apply_palette()
 
         def apply_palette(self):
-            """Background/grid/colormap only; call setData again to recolour."""
+            """Re-read the active palette; call setData again to recolour the triad markers."""
             self.setBackgroundColor(QColor(theme.MANTLE))
             g = QColor(theme.BORDER)
             g.setAlpha(110)
@@ -184,8 +216,9 @@ if HAS_GL:
             self._walls.setData(color=with_alpha(theme.BORDER, 0.35).getRgbF())
             self._cmap = theme_cmap()
             for t in self._text:
-                t.setData(color=QColor(theme.TEXT if getattr(t, "is_title", False)
-                                       else theme.SUBTEXT))
+                t.setData(color=QColor(theme.TEXT if t.is_title else theme.SUBTEXT))
+            if self._ref_data is not None:
+                self._refresh_reference()
             self._readout.setStyleSheet(
                 f"QLabel {{ background: {with_alpha(theme.SURFACE, 0.94).name(QColor.HexArgb)};"
                 f" border: 1px solid {theme.PANEL}; border-radius: 6px; padding: 5px 8px; }}")
@@ -197,12 +230,30 @@ if HAS_GL:
 
         # ── data ───────────────────────────────────────────────────────────
 
-        def setData(self, x, y, z, tri_x, tri_y, tri_z, animate=False, coarse=False):
+        def setData(self, x, y, z, tri_x, tri_y, tri_z, animate=False, coarse=False,
+                    levels=None, raw_dissonance=False, value_scale=1.0, vs_reference=False):
+            """*levels* fixes the colour range (a running sweep); by default it spans *z*.
+
+            With *raw_dissonance*, *z*, *tri_z* and *levels* are raw values: the surface is
+            drawn at the usual height (see raw_height_ref) and the height axis and hover
+            show the raw numbers. *value_scale* (raw / normalized) only tints the hover.
+
+            With *vs_reference* the values are measured against a pinned reference's peak
+            (1.0): the height axis then reaches at least 1 and grows to hold a surface above it.
+            """
+            self._vs_ref = bool(vs_reference)
+            raw = bool(raw_dissonance) or self._vs_ref
+            href = raw_height_ref(z, levels) if raw else 1.0
+            if self._vs_ref:
+                href = max(1.0, href, float(np.max(z)))
+                value_scale = href
             # Dragging a partial refreshes the surface many times a second; a lighter mesh keeps up.
             step = max(1, -(-len(x) // 90)) if coarse else max(1, len(x) // 140)
             xs, ys = x[::step], y[::step]
-            zs = np.ascontiguousarray(z[::step, ::step], dtype=np.float32)
+            zs = z[::step, ::step] / href if raw else z[::step, ::step]
+            zs = np.ascontiguousarray(zs, dtype=np.float32)
             same = (self._zs_raw is not None and self._zs_raw.shape == zs.shape
+                    and raw == self._raw
                     and np.allclose(self._sx, xs) and np.allclose(self._sy, ys))
             # Updates arriving faster than a morph (dragging a partial) just replace the mesh.
             now = time.monotonic()
@@ -210,7 +261,12 @@ if HAS_GL:
             self._last_set = now
             self._x, self._y, self._z = x, y, z
             self._sx, self._sy = xs, ys
-            self._lo, self._hi = float(z.min()), float(z.max())
+            self._raw, self._href = raw, href
+            self._vscale = (float(value_scale) if math.isfinite(value_scale) and value_scale > 0
+                            else 1.0)
+            lo, hi = (tuple(levels) if levels is not None
+                      else (float(z.min()), float(z.max())))
+            self._lo, self._hi = (lo / href, hi / href) if raw else (lo, hi)
             if animate and same:
                 self._morph_from, self._morph_to = self._zs_raw.copy(), zs
                 self._morph.stop()
@@ -223,7 +279,7 @@ if HAS_GL:
                 pts = np.column_stack([
                     to_unit(np.asarray(tri_x), x),
                     to_unit(np.asarray(tri_y), y),
-                    np.asarray(tri_z) * self.Z_SCALE + 0.012,
+                    self._scene_z(np.asarray(tri_z)) + 0.012,
                 ]).astype(np.float32)
                 self._tri = (np.asarray(tri_x), np.asarray(tri_y))
                 self._tri_pts = pts
@@ -242,8 +298,50 @@ if HAS_GL:
                 self._tri_pts = np.zeros((0, 3), dtype=np.float32)
                 if self._dots is not None:
                     self._dots.setVisible(False)
+            self._refresh_height_axis()
             self._rebuild_labels(x, y)
+            self._refresh_reference()
             self._refresh_markers()
+
+        def setReference(self, x, y, z):
+            """Show the pinned surface (*z* in reference units, on its own *x* and *y*) as a
+            faint wireframe over the live one; None clears it."""
+            self._ref_data = None if z is None else (np.asarray(x), np.asarray(y),
+                                                     np.asarray(z, dtype=float))
+            self._refresh_reference()
+
+        def _refresh_reference(self):
+            if self._ref_data is None or self._sx is None:
+                if self._ref_surface is not None:
+                    self._ref_surface.setVisible(False)
+                return
+            x, y, z = self._ref_data
+            # A display mesh of about REF_LINES lines each way, however fine the data is.
+            ki, kj = max(1, len(x) // self.REF_LINES), max(1, len(y) // self.REF_LINES)
+            x, y, z = x[::ki], y[::kj], z[::ki, ::kj]
+            nx = to_unit(x, self._x).astype(np.float32)
+            ny = to_unit(y, self._y).astype(np.float32)
+            zs = (z * self.Z_SCALE / self._href).astype(np.float32)
+            gx, gy = np.meshgrid(nx, ny, indexing="ij")
+            pts = np.stack([gx, gy, zs], axis=-1)
+            # Each grid edge as one segment, for GL 'lines' mode.
+            seg = np.concatenate([
+                np.stack([pts[:-1, :], pts[1:, :]], axis=2).reshape(-1, 3),
+                np.stack([pts[:, :-1], pts[:, 1:]], axis=2).reshape(-1, 3)])
+            color = with_alpha(theme.TEXT, 0.45).getRgbF()
+            if self._ref_surface is None:
+                self._ref_surface = gl.GLLinePlotItem(pos=seg, color=color, mode='lines',
+                                                      width=1.0, antialias=True,
+                                                      glOptions='translucent')
+                self._ref_surface.setDepthValue(5)
+                self.addItem(self._ref_surface)
+            else:
+                self._ref_surface.setData(pos=seg, color=color)
+            self._ref_surface.setVisible(True)
+
+        def _scene_z(self, d):
+            """Scene height of dissonance *d* (raw in raw mode)."""
+            return (d / self._href if self._raw else d) * self.Z_SCALE
 
         def _show_z(self, zs):
             self._zs_raw = zs
@@ -274,24 +372,31 @@ if HAS_GL:
         Z_TICKS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
         @classmethod
-        def _wall_lines(cls):
-            """Segments of the two back walls (x = -1 and y = -1) and their vertical edges."""
+        def _wall_lines(cls, ticks=None):
+            """Segments of the two back walls (x = -1 and y = -1) and their vertical edges,
+            with a line at each of *ticks* (fractions of the full height)."""
             top = cls.Z_SCALE
             seg = []
-            for z in cls.Z_TICKS[1:]:
+            for z in (cls.Z_TICKS[1:] if ticks is None else ticks):
                 z *= top
                 seg += [(-1, -1, z), (1, -1, z), (-1, -1, z), (-1, 1, z)]
             for x, y in ((-1, -1), (1, -1), (-1, 1)):
                 seg += [(x, y, 0), (x, y, top)]
             return np.array(seg, dtype=np.float32)
 
-        @staticmethod
-        def _ratio_ticks(lo, hi):
-            """Round ratios across [lo, hi], about five of them."""
-            raw = (hi - lo) / 5
-            step = next((s for s in (0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0) if s >= raw), 5.0)
-            first = math.ceil(lo / step - 1e-9) * step
-            return np.arange(first, hi + 1e-9, step)
+        def _height_ticks(self):
+            """(fraction of the full height, label) for each height tick above the floor."""
+            if not self._raw:
+                return [(z, f"{z:g}") for z in self.Z_TICKS[1:]]
+            return [(v / self._href, format_raw(v))
+                    for v in raw_ticks(0.0, self._href, 4) if v > 0]
+
+        def _refresh_height_axis(self):
+            """Move the wall lines to the height ticks (raw ticks follow the data)."""
+            key = tuple(f for f, _ in self._height_ticks())
+            if key != self._wall_key:
+                self._wall_key = key
+                self._walls.setData(pos=self._wall_lines(key))
 
         def _rebuild_labels(self, x, y):
             if not hasattr(gl, 'GLTextItem'):
@@ -299,15 +404,18 @@ if HAS_GL:
             items = []          # (position, text, is_title)
             # Floor ticks go on the front edges (the camera starts on the +x, +y side), so
             # the surface never stands between them and the edge they label.
-            for v in self._ratio_ticks(x[0], x[-1]):
+            for v in ratio_ticks(x[0], x[-1], 3):
                 items.append(((float(to_unit([v], x)[0]), 1.1, 0.0), f"{v:g}", False))
-            for v in self._ratio_ticks(y[0], y[-1]):
+            for v in ratio_ticks(y[0], y[-1], 3):
                 items.append(((1.1, float(to_unit([v], y)[0]), 0.0), f"{v:g}", False))
-            for z in self.Z_TICKS[1:]:     # 0 is the floor, where the C axis starts
-                items.append(((1.06, -1.06, z * self.Z_SCALE), f"{z:g}", False))
+            for z, text in self._height_ticks():     # 0 is the floor, where the C axis starts
+                items.append(((1.06, -1.06, z * self.Z_SCALE), text, False))
             items += [((-0.3, 1.34, 0.0), "Voice B Ratio (B / A)", True),
                       ((1.6, 0.05, 0.0), "Voice C Ratio (C / A)", True),
-                      ((1.06, -1.06, self.Z_SCALE + 0.18), "Sensory Dissonance", True)]
+                      ((1.06, -1.06, self.Z_SCALE + 0.18),
+                       "Sensory Dissonance (\u00d7 reference peak)" if self._vs_ref
+                       else "Sensory Dissonance (Raw)" if self._raw else "Sensory Dissonance",
+                       True)]
             tick_font, title_font = QFont("Segoe UI", 8), QFont("Segoe UI", 9)
             for k, (pos, text, title) in enumerate(items):
                 pos = np.array(pos, dtype=np.float32)
@@ -332,19 +440,8 @@ if HAS_GL:
             bi = int(np.argmin(np.abs(self._x - bx)))
             ci = int(np.argmin(np.abs(self._y - cy)))
             return np.array([[float(to_unit([bx], self._x)[0]), float(to_unit([cy], self._y)[0]),
-                              float(self._z[bi, ci]) * self.Z_SCALE + 0.014]], dtype=np.float32)
-
-        def setHighlight(self, bc):
-            self._hl = bc
-            self._refresh_markers()
-
-        def setPlaying(self, bc):
-            if bc is None:
-                self._play_alpha.to(0.0, 420)
-                return
-            self._playing = bc
-            self._refresh_markers()
-            self._play_alpha.to(1.0, 120)
+                              float(self._scene_z(float(self._z[bi, ci]))) + 0.014]],
+                            dtype=np.float32)
 
         def _refresh_markers(self):
             hl = self._marks["hl"]
@@ -417,12 +514,6 @@ if HAS_GL:
             self._readout.hide()
             self._set_snap(None)
 
-        def _set_snap(self, snap):
-            if snap != self._snap:
-                self._snap = snap
-                self.hoveredTriad.emit(snap)
-                self._refresh_markers()
-
         def _nearest_triad(self, pos):
             """The best triad whose marker is within SNAP_PX of widget point *pos*."""
             if not len(self._tri_pts):
@@ -456,13 +547,16 @@ if HAS_GL:
             self._marks["probe"].setVisible(True)
             d = float(self._z[int(np.argmin(np.abs(self._x - bx))),
                               int(np.argmin(np.abs(self._y - cy)))])
+            # Raw readouts show significant digits (a tiny value must not read 0.000); the
+            # colour still follows the normalized value.
+            shown, tint = (format_raw(d), d / self._vscale) if self._raw else (f"{d:.3f}", d)
             self._readout.setText(
                 f"<div style='font-family:Consolas;font-size:11px;line-height:140%'>"
                 f"<b style='color:{VOICE_COLORS['B']}'>B {bx:.3f}</b> &nbsp;"
                 f"<b style='color:{VOICE_COLORS['C']}'>C {cy:.3f}</b><br>"
                 f"<span style='color:{theme.SUBTEXT}'>{ratio_to_interval_name(bx)} \u00b7 "
                 f"{ratio_to_interval_name(cy)}</span><br>"
-                f"<span style='color:{diss_color(d).name()}'>diss {d:.3f}</span></div>")
+                f"<span style='color:{diss_color(tint).name()}'>diss {shown}</span></div>")
             self._readout.adjustSize()
             x = pos.x() + 16
             y = pos.y() - self._readout.height() - 10
@@ -475,8 +569,12 @@ if HAS_GL:
             self._readout.raise_()
 
         def _raycast(self, px, py):
-            if self._zs is None:
-                return None
+            """(B ratio, C ratio) of the surface under widget point (px, py), or None."""
+            hit = self._surface_hit(px, py)
+            return None if hit is None else hit[1]
+
+        def _ray(self, px, py):
+            """(origin, unit direction, length) of the view ray through (px, py), or None."""
             w, h = self.width(), self.height()
             if w <= 0 or h <= 0:
                 return None
@@ -502,12 +600,20 @@ if HAS_GL:
             b = unproject(1.0)
             if a is None or b is None:
                 return None
-
             direction = b - a
             length = float(np.linalg.norm(direction))
             if length <= 0:
                 return None
-            direction /= length
+            return a, direction / length, length
+
+        def _surface_hit(self, px, py):
+            """(scene point, (B ratio, C ratio)) where the ray first meets the surface."""
+            if self._zs is None:
+                return None
+            ray = self._ray(px, py)
+            if ray is None:
+                return None
+            a, direction, length = ray
 
             # Clip the ray to the surface's bounding box so the march stays fine
             zmax = float(self._zs.max())
@@ -545,10 +651,77 @@ if HAS_GL:
             if not below.any():
                 return None
             i = int(np.argmax(below))
-            return float(np.clip(gx[i], self._x[0], self._x[-1])), \
-                float(np.clip(gy[i], self._y[0], self._y[-1]))
+            return pts[i], (float(np.clip(gx[i], self._x[0], self._x[-1])),
+                            float(np.clip(gy[i], self._y[0], self._y[-1])))
 
         # ── camera ─────────────────────────────────────────────────────────
+
+        def _zoom_anchor(self, px, py):
+            """Scene point to zoom about: the surface under the mouse, or else where the
+            mouse ray crosses the plane through the view centre that faces the camera,
+            so the zoom follows the mouse over empty background too."""
+            hit = self._surface_hit(px, py)
+            if hit is not None:
+                return hit[0]
+            ray = self._ray(px, py)
+            if ray is None:
+                return None
+            a, d, _ = ray
+            c = self.opts['center']
+            centre = np.array([c.x(), c.y(), c.z()])
+            cam = self.cameraPosition()
+            normal = np.array([cam.x(), cam.y(), cam.z()]) - centre
+            denom = float(np.dot(d, normal))
+            if abs(denom) < 1e-12:
+                return None
+            t = float(np.dot(centre - a, normal)) / denom
+            return a + d * t if t > 0 else None
+
+        def wheelEvent(self, ev):
+            # Mouse wheel, two-finger trackpad scroll, and trackpad pinch (which Windows
+            # sends as Ctrl + scroll) all zoom towards the cursor.
+            dx, dy = ev.angleDelta().x(), ev.angleDelta().y()
+            delta = dy if abs(dy) >= abs(dx) else dx
+            if delta:
+                pos = ev.position()
+                self._zoom_at(pos.x(), pos.y(), 0.999 ** delta)
+            ev.accept()
+
+        def event(self, ev):
+            # A pinch delivered as a native gesture rather than as Ctrl + scroll.
+            if (ev.type() == QEvent.NativeGesture
+                    and ev.gestureType() == Qt.ZoomNativeGesture):
+                pos = ev.position()
+                self._zoom_at(pos.x(), pos.y(), 1.0 / max(1.0 + ev.value(), 0.05))
+                return True
+            return super().event(ev)
+
+        def _zoom_at(self, px, py, factor):
+            """Scale the camera distance by *factor* (below 1 zooms in) about (px, py)."""
+            d_max = SURFACE_CAMERA['distance']
+            d_old = float(self.opts['distance'])
+            d_new = min(d_old * factor, d_max)
+            if d_new == d_old:
+                return
+            center = np.array([self.opts['center'].x(), self.opts['center'].y(),
+                               self.opts['center'].z()])
+            if d_new < d_old:
+                # Zoom in about the point under the mouse: scaling the camera and its
+                # look-at point towards it together keeps that point where it is on screen.
+                anchor = self._zoom_anchor(px, py)
+                if anchor is not None:
+                    center = anchor + (center - anchor) * (d_new / d_old)
+            else:
+                # Zoom out back towards the default framing, reaching it at the default
+                # distance, so a full zoom-out never leaves the surface off to one side.
+                h = _pan_center(**SURFACE_CAMERA)
+                home = np.array([h.x(), h.y(), h.z()])
+                keep = (d_max - d_new) / (d_max - d_old) if d_old < d_max else 0.0
+                center = home + (center - home) * keep
+            self.opts['distance'] = d_new
+            self.opts['center'] = pg.Vector(*center)
+            self.update()
+            self._hover_timer.start()
 
         def resetView(self, animate=True):
             target = dict(SURFACE_CAMERA)
@@ -592,6 +765,9 @@ else:  # pragma: no cover - fallback when OpenGL is unavailable
             self.setObjectName("emptyText")
 
         def setData(self, *args, **kwargs):
+            pass
+
+        def setReference(self, x, y, z):
             pass
 
         def apply_palette(self):

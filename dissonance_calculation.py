@@ -16,7 +16,8 @@ Requirements:
 
 import numpy as np
 import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D
+from mpl_toolkits.mplot3d import Axes3D as _Axes3D
+# Importing Axes3D registers the projection on older Matplotlib versions.
 import sounddevice as sd
 
 # ─── Spectrum Configuration ───────────────────────────────────────────────────
@@ -45,23 +46,6 @@ def amp_to_loudness(amp):
     return loudness
 
 
-def dissonance_pair(f1, f2, l1, l2):
-    """Compute dissonance between two pure tones (Sethares model)."""
-    x = 0.24
-    s1 = 0.0207
-    s2 = 18.96
-    b1 = 3.51
-    b2 = 5.75
-
-    fmin = min(f1, f2)
-    fmax = max(f1, f2)
-    s = x / (s1 * fmin + s2)
-    p = s * (fmax - fmin)
-
-    l12 = min(l1, l2)
-    return l12 * (np.exp(-b1 * p) - np.exp(-b2 * p))
-
-
 def dissonance_pair_vectorized(f1, f2, l1, l2):
     """Vectorized dissonance between two pure tones."""
     x = 0.24
@@ -85,7 +69,6 @@ def compute_dissonance_2d(spectrum, ref_freq, max_interval, step_size):
     """Compute dissonance as a function of interval ratio (vectorized)."""
     freq_ratios = np.array(spectrum["freq"])
     amps = np.array(spectrum["amp"])
-    n = len(freq_ratios)
     loudness = amp_to_loudness(amps)
 
     ratios = np.arange(1.0, max_interval, step_size)
@@ -138,15 +121,6 @@ def compute_dissonance_2d(spectrum, ref_freq, max_interval, step_size):
     return ratios, dissonance_values
 
 
-def find_minima_2d(ratios, dissonance_values, prominence=0.02):
-    """Find local minima (consonant intervals) in the dissonance curve."""
-    from scipy.signal import find_peaks
-    # Invert to find minima as peaks
-    inverted = -dissonance_values
-    peaks, properties = find_peaks(inverted, prominence=prominence)
-    return ratios[peaks], dissonance_values[peaks]
-
-
 def find_minima_2d_simple(ratios, dissonance_values, window=5):
     """Find local minima without scipy dependency."""
     minima_x = []
@@ -165,7 +139,6 @@ def compute_dissonance_3d(spectrum, ref_freq, max_interval, step_size):
     """Compute dissonance surface for triads (vectorized with NumPy)."""
     freq_ratios = np.array(spectrum["freq"])
     amps = np.array(spectrum["amp"])
-    n = len(freq_ratios)
     loudness = amp_to_loudness(amps)
 
     ratios = np.arange(1.0, max_interval, step_size)
@@ -181,8 +154,6 @@ def compute_dissonance_3d(spectrum, ref_freq, max_interval, step_size):
     f2 = f2_grid.ravel()
     l1 = l1_grid.ravel()
     l2 = l2_grid.ravel()
-    P = len(f1)
-
     print(f"Computing 3D dissonance surface ({num_steps}x{num_steps} = {num_steps**2} points)...")
 
     # Term 1: d(f1, f2) — constant, independent of r and s
@@ -372,7 +343,7 @@ def plot_3d_interactive(spectrum, ref_freq):
 
     # --- 3D Surface Plot ---
     fig1 = plt.figure(figsize=(10, 8))
-    ax1 = fig1.add_subplot(111, projection='3d')
+    ax1 = fig1.add_subplot(111, projection=_Axes3D.name)
     surf = ax1.plot_surface(X, Y, z_data.T, cmap='coolwarm',
                             alpha=0.85, rstride=2, cstride=2)
     ax1.set_xlabel('Ratio 1')

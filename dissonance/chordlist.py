@@ -6,27 +6,24 @@ import copy
 import itertools
 import json
 import math
-import os
 import random
-from pathlib import Path
 
-from PySide6.QtCore import (QAbstractAnimation, QObject, QPoint, QRect, QRectF, QStandardPaths,
-                            QTimer, QVariantAnimation, Qt, Signal)
+from PySide6.QtCore import (QAbstractAnimation, QObject, QRect, QRectF, QTimer,
+                            QVariantAnimation, Qt, Signal)
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QGraphicsOpacityEffect,
-                               QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSizePolicy,
+                               QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 from . import theme
-from .audio import PLAY_STYLES
 from .model import compute_dissonance_3d, CURVE_MARGIN, interval_value, triad_evaluator
-from .music import format_hz, note_text, parse_ratio, RATIO_HELP
+from .music import (DEFAULT_REF, format_hz, format_ratio, note_text, parse_hz, parse_ratio,
+                    RATIO_HELP)
 from .piano import NoteButton
-from .presets import PRESET_NOTES, PRESETS
+from .presets import data_path, PRESETS, write_json
 from .theme import diss_color, draw_icon, mix, mono_font, with_alpha
-from .widgets import (Button, crossfade, Field, NoWheelCombo, Popover, rounded, SmoothScroller,
-                      Tween)
+from .widgets import (Button, crossfade, Field, global_rect, NamePopover, NoWheelCombo,
+                      rounded, SmoothScroller, Tween)
 
 
 MAX_NOTES = 3
@@ -35,6 +32,16 @@ _ids = itertools.count(1)       # identifies a chord on screen while rows move a
 
 def chord_ratios(chord):
     return [parse_ratio(n) for n in chord["notes"]]
+
+
+def shown_note(note):
+    """A chord note as typed, with a long decimal ratio cut to three places for display."""
+    try:
+        value = float(note)
+    except ValueError:
+        return note             # a fraction or cents, shown exactly as typed
+    long = "e" in note.lower() or len(note.partition(".")[2]) > 3
+    return format_ratio(value) if long else note
 
 
 def chord_value(chord, max_ratio, step, surfaces):
@@ -101,10 +108,7 @@ class ChordListStore(QObject):
 
     def __init__(self, path=None, parent=None):
         super().__init__(parent)
-        if path is None:
-            folder = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
-            path = Path(folder or Path.home()) / "chord_lists.json"
-        self.path = Path(path)
+        self.path = data_path(path, "chord_lists.json")
         self._lists = {}            # name -> [chord], in the order created
         self.current = None
         self.load_error = None
@@ -129,8 +133,8 @@ class ChordListStore(QObject):
     def names(self):
         return list(self._lists)
 
-    def chords(self, name=None):
-        return copy.deepcopy(self._lists.get(self.current if name is None else name, []))
+    def chords(self):
+        return copy.deepcopy(self._lists.get(self.current, []))
 
     def validate_name(self, name, exclude=None):
         """Why *name* can't be used for a list, or None."""
@@ -152,9 +156,9 @@ class ChordListStore(QObject):
             k += 1
         return f"{base} {k}"
 
-    def set_chords(self, chords, name=None):
+    def set_chords(self, chords):
         lists = dict(self._lists)
-        lists[self.current if name is None else name] = [_saved(c) for c in chords]
+        lists[self.current] = [_saved(c) for c in chords]
         self._write(lists, self.current)
 
     def set_current(self, name):
@@ -181,12 +185,10 @@ class ChordListStore(QObject):
         return chords
 
     def _write(self, lists, current):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
         payload = {"version": 1, "current": current,
                    "lists": [dict(name=n, chords=c) for n, c in lists.items()]}
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+        # Unlike presets and scales, chord lists keep non-ASCII text unescaped.
+        write_json(self.path, payload, ensure_ascii=False)
         self._lists = lists
         self.current = current
         self.changed.emit()
@@ -196,79 +198,27 @@ class ChordListStore(QObject):
 #  Widgets
 # ═══════════════════════════════════════════════════════════════════════════
 
-class NamePopover(Popover):
-    """Asks for a list name."""
-
-    accepted = Signal(str)
+class ListNamePopover(NamePopover):
+    """Asks for a chord-list name; *check(name)* says why a name can't be used."""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__("List name", ChordListStore.MAX_NAME, parent)
         self._check = None
-        s = self.SHADOW
-        col = QVBoxLayout(self)
-        col.setContentsMargins(s + 16, s + 13, s + 16, s + 14)
-        col.setSpacing(9)
-        self.title = QLabel()
-        self.title.setObjectName("cardTitle")
-        col.addWidget(self.title)
-        self.name = QLineEdit()
-        self.name.setPlaceholderText("List name")
-        self.name.setMaxLength(ChordListStore.MAX_NAME + 10)
-        self.name.setFixedWidth(300)
-        self.name.textChanged.connect(self._validate)
-        col.addWidget(self.name)
-        self.note = QLabel()
-        self.note.setObjectName("hint")
-        self.note.setTextFormat(Qt.RichText)
-        col.addWidget(self.note)
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        row.addStretch(1)
-        cancel = Button("Cancel", kind="ghost", height=30)
-        cancel.clicked.connect(self.dismiss)
-        row.addWidget(cancel)
-        self.btn_ok = Button("Create", kind="primary", height=30)
-        self.btn_ok.clicked.connect(self._accept)
-        row.addWidget(self.btn_ok)
-        col.addLayout(row)
+        self._action = "Create"
 
     def popup(self, anchor, title, text, action, check):
-        """*check(name)* returns why a name can't be used, or None."""
-        self._check = check
-        self.title.setText(title.upper())
-        self.btn_ok.setText(action)
-        self.btn_ok.updateGeometry()
-        self.name.setText(text)
-        self._validate()
-        super().popup(anchor)
-        self.name.setFocus()
-        self.name.selectAll()
+        self._check, self._action = check, action
+        super().popup(anchor, title, text)
 
-    def _validate(self):
-        err = self._check(self.name.text()) if self._check else None
-        if err and self.name.text().strip():
-            self.note.setText(f"<span style='color:{theme.RED}'>{err}</span>")
-        else:
-            self.note.setText("Lists save automatically as you edit them")
-        self.btn_ok.setEnabled(err is None)
-        return err is None
-
-    def _accept(self):
-        if self._validate():
-            self.accepted.emit(self.name.text().strip())
-            self.dismiss()
-
-    def keyPressEvent(self, ev):
-        if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self._accept()
-            return
-        super().keyPressEvent(ev)
+    def review(self, name):
+        err = self._check(name) if self._check else None
+        return err, "", self._action
 
 
 class ChordRow(QWidget):
     """One chord: number, name and details, with play, edit and remove buttons."""
 
-    playRequested = Signal(object, str)
+    playRequested = Signal(object)
     editRequested = Signal(object)
     deleteRequested = Signal(object)
 
@@ -295,13 +245,10 @@ class ChordRow(QWidget):
         lay.setContentsMargins(0, 0, 12, 0)
         lay.setSpacing(6)
         lay.addStretch(1)
-        self.play_buttons = []
-        for style in PLAY_STYLES:
-            btn = Button(style, "ph.play-fill", kind="play", height=30,
-                         tooltip=f"Play this chord ({style.lower()})")
-            btn.clicked.connect(lambda _=False, s=style: self.playRequested.emit(self.cid, s))
-            lay.addWidget(btn, 0, Qt.AlignVCenter)
-            self.play_buttons.append(btn)
+        self.btn_play = Button("Play", "ph.play-fill", kind="play", height=30,
+                               tooltip="Play this chord with the current playback sound")
+        self.btn_play.clicked.connect(lambda: self.playRequested.emit(self.cid))
+        lay.addWidget(self.btn_play, 0, Qt.AlignVCenter)
         lay.addSpacing(4)
         edit = Button(icon="ph.pencil-simple", kind="ghost", height=30,
                       tooltip="Edit this chord  (double-click)")
@@ -360,10 +307,7 @@ class ChordRow(QWidget):
         if self.dragging:
             self.parentWidget().drag_move(pos)
         elif self._press is None:
-            if self._on_grip(ev):
-                self.setCursor(Qt.OpenHandCursor)
-            else:
-                self.unsetCursor()
+            self._grip_cursor(ev)
         super().mouseMoveEvent(ev)
 
     def mouseReleaseEvent(self, ev):
@@ -371,12 +315,15 @@ class ChordRow(QWidget):
             self.dragging = False
             self._lift.to(0.0, 240)
             self.parentWidget().drag_end()
+        self._grip_cursor(ev)
+        self._press = None
+        super().mouseReleaseEvent(ev)
+
+    def _grip_cursor(self, ev):
         if self._on_grip(ev):
             self.setCursor(Qt.OpenHandCursor)
         else:
             self.unsetCursor()
-        self._press = None
-        super().mouseReleaseEvent(ev)
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -405,13 +352,13 @@ class ChordRow(QWidget):
                       number_rect, 16)
 
         left = r.left() + 46
-        right = self.play_buttons[0].x() - 14 if self.play_buttons else r.right() - 12
+        right = self.btn_play.x() - 14
         c = self.chord
         # Dissonance value with a bar, like the ranked results ("…" while it's computed).
         vfont = mono_font(10, bold=True)
         p.setFont(vfont)
         value_rect = QRectF(right - 80, r.top() + 9, 80, 18)
-        if "_diss" not in c or c["_diss"] is None:
+        if c.get("_diss") is None:
             p.setPen(QColor(theme.MUTED))
             p.drawText(value_rect, Qt.AlignRight | Qt.AlignTop,
                        "\u2026" if "_diss" not in c else "\u2014")
@@ -438,7 +385,7 @@ class ChordRow(QWidget):
         sub_font.setPixelSize(11)
         p.setFont(sub_font)
         p.setPen(QColor(theme.MUTED))
-        sub = (f"{' : '.join(c['notes'])}   \u00b7   {note_text(c['ref'])}  "
+        sub = (f"{' : '.join(map(shown_note, c['notes']))}   \u00b7   {note_text(c['ref'])}  "
                f"{format_hz(c['ref'])} Hz   \u00b7   {c['timbre']}")
         p.drawText(QRectF(left, r.top() + 31, width, 18), Qt.AlignLeft | Qt.AlignTop,
                    QFontMetricsF(sub_font).elidedText(sub, Qt.ElideRight, width))
@@ -447,7 +394,7 @@ class ChordRow(QWidget):
 class ChordListView(QWidget):
     """The chords as rows that slide to their new places when the order changes."""
 
-    playRequested = Signal(object, str)
+    playRequested = Signal(object)
     editRequested = Signal(object)
     deleteRequested = Signal(object)
     reordered = Signal(list)        # chord ids in their new order, after a drag
@@ -622,7 +569,7 @@ class _Panel(QWidget):
 class ChordListPage(QWidget):
     """Build, save, shuffle and play lists of named chords."""
 
-    playRequested = Signal(object, object)      # chord, play style (None: the current one)
+    playRequested = Signal(object)              # chord, played in the current style
     pianoRequested = Signal(QRect, float)       # anchor, fundamental
     message = Signal(str, str)                  # status text, colour role
     notify = Signal(str, str, object)           # toast text, kind, (label, action) or None
@@ -745,7 +692,7 @@ class ChordListPage(QWidget):
         self._scroller = SmoothScroller(self.scroll)
         col.addWidget(self.scroll, 1)
 
-        self.name_pop = NamePopover(self)
+        self.name_pop = ListNamePopover(self)
         self.name_pop.accepted.connect(lambda name: self._name_action(name))
         self._name_action = None
 
@@ -894,10 +841,11 @@ class ChordListPage(QWidget):
     # ── lists ──────────────────────────────────────────────────────────────
 
     def _fill_lists(self):
+        names = self.store.names()
         self.list_combo.blockSignals(True)
         self.list_combo.clear()
-        self.list_combo.addItems(self.store.names())
-        self.list_combo.setCurrentIndex(self.store.names().index(self.store.current))
+        self.list_combo.addItems(names)
+        self.list_combo.setCurrentIndex(names.index(self.store.current))
         self.list_combo.blockSignals(False)
 
     def _load_current(self, animate=True):
@@ -929,12 +877,9 @@ class ChordListPage(QWidget):
         if name != self.store.current:
             self._switch_to(name)
 
-    def _anchor(self, widget):
-        return QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
-
     def _ask_name(self, anchor_widget, title, text, action, check, then):
         self._name_action = then
-        self.name_pop.popup(self._anchor(anchor_widget), title, text, action, check)
+        self.name_pop.popup(global_rect(anchor_widget), title, text, action, check)
 
     def _new_list(self):
         def create(name):
@@ -1025,7 +970,6 @@ class ChordListPage(QWidget):
                           "note uses A, the second B and the third C", Qt.ToolTipRole)
         for name, _, _ in PRESETS:
             combo.addItem(name, f"preset:{name}")
-            combo.setItemData(combo.count() - 1, PRESET_NOTES.get(name, ""), Qt.ToolTipRole)
         users = self.presets.names()
         if users:
             combo.insertSeparator(combo.count())
@@ -1080,14 +1024,10 @@ class ChordListPage(QWidget):
         if notes_err:
             problems.append(notes_err)
         self.f_notes.setInvalid(bool(notes_err), notes_err)
-        try:
-            ref = float(self.f_ref.text())
-            ref_err = None if math.isfinite(ref) and ref > 0 else "above 0"
-        except ValueError:
-            ref_err = "a number"
-        if ref_err:
-            problems.append(f"The fundamental must be {ref_err} (Hz)")
-        self.f_ref.setInvalid(bool(ref_err), problems[-1] if ref_err else None)
+        ref = parse_hz(self.f_ref.text())
+        if ref is None:
+            problems.append("The fundamental must be a number above 0 (Hz)")
+        self.f_ref.setInvalid(ref is None, None if ref is not None else problems[-1])
         if problems:
             self._say(problems[0], error=True)
             return None
@@ -1103,48 +1043,31 @@ class ChordListPage(QWidget):
     def preview(self):
         chord = self._editor_chord()
         if chord is not None:
-            self.playRequested.emit(chord, None)
+            self.playRequested.emit(chord)
 
     def setFundamental(self, freq):
         self.f_ref.edit.setText(format_hz(freq))
 
     def _update_note_button(self):
-        try:
-            f = float(self.f_ref.text())
-            ok = math.isfinite(f) and f > 0
-        except ValueError:
-            ok = False
-        self.btn_note.setText(note_text(f) if ok else "Piano")
-        if ok:
+        f = parse_hz(self.f_ref.text())
+        self.btn_note.setText(note_text(f) if f is not None else "Piano")
+        if f is not None:
             self.f_ref.setInvalid(False)
 
-    def fundamental(self):
-        try:
-            f = float(self.f_ref.text())
-        except ValueError:
-            return None
-        return f if math.isfinite(f) and f > 0 else None
-
     def _open_piano(self):
-        top_left = self.f_ref.mapToGlobal(QPoint(0, 0))
-        bottom_right = self.btn_note.mapToGlobal(QPoint(self.btn_note.width() - 1,
-                                                        self.btn_note.height() - 1))
-        freq = self.fundamental()
-        if freq is None:
-            try:
-                freq = float(self._fundamental())
-            except ValueError:
-                freq = 261.63
-        self.pianoRequested.emit(QRect(top_left, bottom_right), freq)
+        freq = (parse_hz(self.f_ref.text()) or parse_hz(self._fundamental())
+                or DEFAULT_REF)
+        self.pianoRequested.emit(global_rect(self.f_ref, self.btn_note), freq)
 
     def _submit(self):
         chord = self._editor_chord()
         if chord is None:
             return
-        if self._editing is not None and self._index(self._editing) is not None:
+        i = self._index(self._editing) if self._editing is not None else None
+        if i is not None:
             chord["_id"] = self._editing
-            chord["seq"] = self.chords[self._index(self._editing)].get("seq", 0)
-            self.chords[self._index(self._editing)] = chord
+            chord["seq"] = self.chords[i].get("seq", 0)
+            self.chords[i] = chord
             self._end_edit(animate=True)
             self.message.emit(f"Updated \u201c{chord['name']}\u201d", "GREEN")
         else:
@@ -1208,10 +1131,10 @@ class ChordListPage(QWidget):
 
     # ── rows ───────────────────────────────────────────────────────────────
 
-    def _play_row(self, cid, style):
+    def _play_row(self, cid):
         i = self._index(cid)
         if i is not None:
-            self.playRequested.emit(self.chords[i], style)
+            self.playRequested.emit(self.chords[i])
 
     def setPlaying(self, cid):
         self.list_view.setPlaying(cid)

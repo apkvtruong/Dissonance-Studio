@@ -211,19 +211,28 @@ def _curve_raw(spec_a, spec_b, ref_freq, ratios):
                      + _np_cross(base_a, loud_a, base_b, loud_b, c) for c in ratios])
 
 
-def compute_curve(spec_a, spec_b, ref_freq, stop):
-    """Dissonance curve from ratio 0.9 to *stop*, normalised to its peak, with its minima."""
+def compute_curve(spec_a, spec_b, ref_freq, stop, norm=None):
+    """Dissonance curve from ratio 0.9 to *stop* with its minima, divided by *norm*, or by
+    its own peak when *norm* is None; 'peak' is that unnormalised peak and 'curve_scale'
+    the divisor actually used (1 when it isn't positive), so raw = normalised * scale."""
     ratios = np.arange(0.9, stop, STEP_2D)
     raw = _curve_raw(spec_a, spec_b, ref_freq, ratios)
     peak = float(raw.max()) if len(raw) else 0.0
-    diss = raw / (peak if peak > 0 else 1.0)
+    scale = peak if norm is None else norm
+    scale = float(scale) if scale > 0 else 1.0
+    diss = raw / scale
     minima_x, minima_y = find_minima(ratios, diss)
-    return dict(ratios_2d=ratios, diss_2d=diss, minima_x=minima_x, minima_y=minima_y)
+    return dict(ratios_2d=ratios, diss_2d=diss, minima_x=minima_x, minima_y=minima_y,
+                peak=peak, curve_scale=scale)
 
 
 def compute_dissonance_3d(spec_a, spec_b, spec_c, ref_freq, max_interval, step_size,
-                          progress=None, check=None):
-    """Dissonance surface indexed [voice B ratio, voice C ratio]; A is fixed."""
+                          progress=None, check=None, norm=None, return_scale=False):
+    """Dissonance surface indexed [voice B ratio, voice C ratio]; A is fixed.
+
+    Divided by *norm*, or by its own peak when *norm* is None. With *return_scale* a
+    fourth value is returned: the divisor actually used (1 when it isn't positive).
+    """
     base_a, loud_a = _voice_arrays(spec_a, ref_freq)
     base_b, loud_b = _voice_arrays(spec_b, ref_freq)
     base_c, loud_c = _voice_arrays(spec_c, ref_freq)
@@ -261,10 +270,49 @@ def compute_dissonance_3d(spec_a, spec_b, spec_c, ref_freq, max_interval, step_s
         if progress is not None:
             progress(r1 / n)
 
-    max_z = z.max()
-    if max_z > 0:
-        z /= max_z
-    return ratios, ratios, z
+    scale = z.max() if norm is None else norm
+    scale = float(scale) if scale > 0 else 1.0
+    z /= scale
+    return (ratios, ratios, z, scale) if return_scale else (ratios, ratios, z)
+
+
+def display_scale(value):
+    """A recorded normalisation divisor as a positive float; 1 when absent or unusable."""
+    try:
+        scale = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    return scale if np.isfinite(scale) and scale > 0 else 1.0
+
+
+def raw_curve_data(data):
+    """A curve payload (from compute_curve, as the worker publishes it) shown on the raw
+    scale: 'diss_2d' and 'minima_y' times 'curve_scale', and a sweep's held curves swapped
+    for 'raw_sweep_curves'. A new dict; *data* is left untouched."""
+    scale = display_scale(data.get("curve_scale"))
+    out = dict(data)
+    for key in ("diss_2d", "minima_y"):
+        if data.get(key) is not None:
+            out[key] = np.asarray(data[key], dtype=float) * scale
+    if "sweep_curves" in data or "raw_sweep_curves" in data:
+        out["sweep_curves"] = data.get("raw_sweep_curves")
+    return out
+
+
+def raw_surface_data(data):
+    """A surface payload shown on the raw scale: 'z_3d' and the third array of 'tri_vis'
+    times 'surface_scale', colour 'levels' taken from 'raw_levels' and 'raw_dissonance'
+    set. A new dict; *data* is left untouched."""
+    scale = display_scale(data.get("surface_scale"))
+    out = dict(data)
+    if data.get("z_3d") is not None:
+        out["z_3d"] = np.asarray(data["z_3d"], dtype=float) * scale
+    tri = data.get("tri_vis")
+    if tri is not None and len(tri) >= 3:
+        out["tri_vis"] = (*tri[:2], np.asarray(tri[2], dtype=float) * scale, *tri[3:])
+    out["levels"] = data.get("raw_levels")
+    out["raw_dissonance"] = True
+    return out
 
 
 def find_minima(ratios, dissonance_values, window=5, min_prominence=0.002):
@@ -304,11 +352,9 @@ def find_minima(ratios, dissonance_values, window=5, min_prominence=0.002):
 
 
 def _triad_arrays(spectra, ref_freq):
-    base = np.concatenate([ref_freq * np.asarray(v["freq"], dtype=float) for v in spectra])
-    loud = np.concatenate([amp_to_loudness(np.asarray(v["amp"], dtype=float))
-                           for v in spectra])
-    owner = np.repeat(np.arange(3), [len(v["freq"]) for v in spectra]).astype(np.int64)
-    return base, loud, owner
+    bases, louds = zip(*(_voice_arrays(v, ref_freq) for v in spectra))
+    owner = np.repeat(np.arange(3), [len(b) for b in bases]).astype(np.int64)
+    return np.concatenate(bases), np.concatenate(louds), owner
 
 
 def interval_value(spec_a, spec_b, ref_freq, ratio, stop):
@@ -459,3 +505,15 @@ def find_minima_3d(ratios_x, ratios_y, z_data, spectra, ref_freq, top_n=10,
         results = results[:top_n]
     rx, ry, rz = zip(*results)
     return np.array(rx), np.array(ry), np.array(rz)
+
+
+def best_triads(tri_x, tri_y, tri_z, within_octave=True, limit=10):
+    """The *limit* most consonant triads, optionally only those inside one octave."""
+    bx, cy, dz = (np.asarray(v, dtype=float) for v in (tri_x, tri_y, tri_z))
+    if within_octave:
+        # 20-cent guard: anything nearer than this just reads as an octave.
+        octave = 2.0 * 2 ** (-20 / 1200)
+        keep = (bx < octave) & (cy < octave)
+        bx, cy, dz = bx[keep], cy[keep], dz[keep]
+    order = np.argsort(dz)[:limit]
+    return bx[order], cy[order], dz[order]

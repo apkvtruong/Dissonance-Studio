@@ -13,8 +13,8 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QLinearGradien
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from . import theme
-from .music import (describe_freq, freq_to_midi, midi_to_freq, note_name, PIANO_HIGH,
-                    PIANO_LOW)
+from .music import (DEFAULT_REF, describe_freq, freq_to_midi, midi_to_freq, note_name,
+                    PIANO_HIGH, PIANO_LOW)
 from .theme import is_dark, mix, with_alpha
 from .widgets import Button, Popover, rounded, Tween
 
@@ -555,14 +555,19 @@ class PianoOverview(QWidget):
 
 
 class PianoPopup(Popover):
-    """Floating keyboard for picking the fundamental."""
+    """Floating keyboard for picking the fundamental. With *selection_only* it only picks a
+    note: no play button, and Space doesn't ask to play."""
 
     noteChosen = Signal(float)     # Hz
     playRequested = Signal()
 
-    def __init__(self, parent=None):
+    CAPTION = "FUNDAMENTAL  \u00b7  VOICE A"
+    PLAY_TIP = "Play voice A at this fundamental  (Space)"
+
+    def __init__(self, parent=None, *, selection_only=False):
         super().__init__(parent)
-        self._freq = 261.63
+        self.selection_only = selection_only
+        self._freq = DEFAULT_REF
         self._hz = Tween(self, math.log2(self._freq), 320, self._show_hz)
 
         self.keyboard = PianoKeyboard()
@@ -579,7 +584,7 @@ class PianoPopup(Popover):
         head.addWidget(self.note_label, 0, Qt.AlignVCenter)
         info = QVBoxLayout()
         info.setSpacing(1)
-        self.caption = QLabel("FUNDAMENTAL  \u00b7  VOICE A")
+        self.caption = QLabel(self.CAPTION)
         self.caption.setObjectName("cardTitle")
         self.hz_label = QLabel()
         self.hz_label.setObjectName("pianoHz")
@@ -600,17 +605,21 @@ class PianoPopup(Popover):
         self.range_label.setAlignment(Qt.AlignCenter)
         self.range_label.setFixedWidth(66)
         self.btn_play = Button(icon="ph.play-fill", kind="play", height=30,
-                               tooltip="Play voice A at this fundamental  (Space)")
+                               tooltip=self.PLAY_TIP)
         self.btn_close = Button(icon="ph.x", kind="ghost", height=30, tooltip="Close  (Esc)")
         sep = QFrame()
         sep.setObjectName("vsep")
         sep.setFixedSize(1, 22)
         for widget in (self.btn_prev, self.range_label, self.btn_next):
             head.addWidget(widget, 0, Qt.AlignVCenter)
-        head.addSpacing(4)
-        head.addWidget(sep, 0, Qt.AlignVCenter)
-        head.addSpacing(4)
-        head.addWidget(self.btn_play, 0, Qt.AlignVCenter)
+        if selection_only:
+            sep.hide()
+            self.btn_play.hide()
+        else:
+            head.addSpacing(4)
+            head.addWidget(sep, 0, Qt.AlignVCenter)
+            head.addSpacing(4)
+            head.addWidget(self.btn_play, 0, Qt.AlignVCenter)
         head.addWidget(self.btn_close, 0, Qt.AlignVCenter)
         col.addLayout(head)
         col.addWidget(self.overview)
@@ -618,7 +627,8 @@ class PianoPopup(Popover):
 
         foot = QHBoxLayout()
         foot.setSpacing(12)
-        hint = QLabel("Click a key to set the fundamental  \u00b7  drag across keys to glide"
+        action = "choose the note" if selection_only else "set the fundamental"
+        hint = QLabel(f"Click a key to {action}  \u00b7  drag across keys to glide"
                       "  \u00b7  \u2190 \u2192 semitone  \u00b7  \u2191 \u2193 octave")
         hint.setObjectName("hint")
         # The keyboard sets the width; the hint mustn't stretch the popup.
@@ -643,8 +653,7 @@ class PianoPopup(Popover):
 
     # ── opening and closing ────────────────────────────────────────────────
 
-    def popup(self, anchor, freq, caption="FUNDAMENTAL  \u00b7  VOICE A",
-              play_tip="Play voice A at this fundamental  (Space)"):
+    def popup(self, anchor, freq, caption=CAPTION, play_tip=PLAY_TIP):
         self.caption.setText(caption)
         self.btn_play.setToolTip(play_tip)
         self.setFrequency(freq, animate=False)
@@ -717,7 +726,7 @@ class PianoPopup(Popover):
             self.dismiss()
             return
         if key == Qt.Key_Space:
-            if not ev.isAutoRepeat():
+            if not (ev.isAutoRepeat() or self.selection_only):
                 self.playRequested.emit()
             return
         step = {Qt.Key_Left: -1, Qt.Key_Right: 1, Qt.Key_Down: -12, Qt.Key_Up: 12}.get(key)

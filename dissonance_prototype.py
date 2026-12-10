@@ -872,8 +872,6 @@ class DissonanceApp:
                              command=lambda r=x: self._play_ratio(r))
             btn.pack(anchor='w', fill='x', pady=1)
 
-    # ─── Audio Playback ───
-
     def _draw_triads_list(self):
         for widget in self.triads_frame.winfo_children():
             widget.destroy()
@@ -885,15 +883,15 @@ class DissonanceApp:
         triads = list(zip(self.minima_3d_x, self.minima_3d_y, self.minima_3d_z))
         triads.sort(key=lambda t: t[2])  # most consonant first
 
-        shown = triads
-
-        for bx, cy, dz in shown:
+        for bx, cy, dz in triads:
             b_name = ratio_to_interval_name(bx)
             c_name = ratio_to_interval_name(cy)
             text = f"B={bx:.3f} ({b_name})  C={cy:.3f} ({c_name})  diss: {dz:.3f}"
             btn = ttk.Button(self.triads_frame, text=text,
                              command=lambda rb=bx, rc=cy: self._play_triad_ratio(rb, rc))
             btn.pack(anchor='w', fill='x', pady=1)
+
+    # ─── Audio Playback ───
 
     def _play_triad_ratio(self, ratio_b, ratio_c):
         spec_a = self.panel_a.get_spectrum()

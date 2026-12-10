@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import numpy as np
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter,
+from PySide6.QtGui import (QColor, QFontMetricsF, QImage, QLinearGradient, QPainter,
                            QPen, QPixmap, QTextDocument, QVector4D)
 from PySide6.QtWidgets import QApplication, QLabel
 
 import pyqtgraph as pg
 
-from .export import (FIG_CMAPS, FIG_FONTS, FIG_LABEL_MODES, FigureEditor,
-                     nice_ticks as _nice_ticks, SCREEN_DPI, triad_figure_label, write_device)
-from .plots import to_unit
-from .surface import gl, HAS_GL
+from .animation import add_caption, caption_height
+from .export import (FIG_CMAPS, FIG_FONTS, FIG_LABEL_MODES, figure_font, FigureEditor,
+                     leader_line, paint_image, SCREEN_DPI, triad_figure_label, write_device)
+from .plots import nice_ticks, ratio_ticks, to_unit
+from .surface import format_raw, gl, HAS_GL, raw_height_ref, raw_ticks
 
 if HAS_GL:
     from PySide6 import QtOpenGL
@@ -77,6 +80,45 @@ class SurfaceRenderer:
         self._items = []
         self._snap = (None, None)
         self._ink = {}
+        self._href = None
+
+    def set_data(self, data):
+        """Draw *data* from now on; caches are kept while the surface itself is unchanged."""
+        same = (data.get("z_3d") is self.data.get("z_3d")
+                and data.get("levels") == self.data.get("levels")
+                and (bool(data.get("raw_dissonance")), bool(data.get("reference_scaled")))
+                == (bool(self.data.get("raw_dissonance")),
+                    bool(self.data.get("reference_scaled"))))
+        self.data = data
+        self._href = None
+        if not same:
+            self._key = None
+            self._snap = (None, None)
+            self._ink = {}
+
+    @property
+    def raw(self):
+        """Whether the surface needs its own height scale and number format: raw dissonance,
+        or reference-relative values reaching past 1."""
+        return bool(self.data.get("raw_dissonance") or self.data.get("reference_scaled"))
+
+    def height_ref(self):
+        """Dissonance drawn at the full scene height: 1 for a normalized surface, and for a
+        raw one the reference that brings its heights onto the same scale."""
+        if not self.raw:
+            return 1.0
+        if self._href is None:
+            self._href = raw_height_ref(self.data["z_3d"], self.data.get("levels"))
+            if not self.data.get("raw_dissonance"):
+                # Reference-relative: a frame may top the sweep's sampled levels.
+                self._href = max(1.0, self._href, float(np.max(self.data["z_3d"])))
+        return self._href
+
+    def levels(self):
+        """Colour range: fixed across a sweep's frames, else the surface's own."""
+        levels = self.data.get("levels")
+        z = self.data["z_3d"]
+        return tuple(levels) if levels is not None else (float(z.min()), float(z.max()))
 
     def close(self):
         self.view.close()
@@ -94,8 +136,13 @@ class SurfaceRenderer:
             x, y, z = self.data["x_3d"], self.data["y_3d"], self.data["z_3d"]
             step = max(1, len(x) // self.STEPS)
             xs, ys = x[::step], y[::step]
-            zs = np.ascontiguousarray(z[::step, ::step], dtype=np.float32)
-            lo, hi = float(z.min()), float(z.max())
+            zs = z[::step, ::step]
+            lo, hi = self.levels()
+            if self.raw:
+                # Heights and colours are worked out on the normalized scale.
+                href = self.height_ref()
+                zs, lo, hi = zs / href, lo / href, hi / href
+            zs = np.ascontiguousarray(zs, dtype=np.float32)
             colors = pg.colormap.get(st["cmap"]).map(
                 (zs - lo) / max(hi - lo, 1e-9), mode='float')
             surface = gl.GLSurfacePlotItem(
@@ -123,8 +170,16 @@ class SurfaceRenderer:
         return (st["cmap"], st["shading"], st["floor"], st["zscale"],
                 st["azimuth"], st["elevation"], st["distance"])
 
-    def ink_box(self, st, aspect):
-        """Fractions (x0, y0, x1, y1) of a full render that the surface occupies."""
+    def ink_box(self, st, aspect, data=None):
+        """Fractions (x0, y0, x1, y1) of a full render that the surface occupies
+        (the surface of *data*, if given, else the current one)."""
+        if data is not None and data is not self.data:
+            saved = self.data
+            self.set_data(data)
+            try:
+                return self.ink_box(st, aspect)
+            finally:
+                self.set_data(saved)
         key = ("ink", self._style_key(st), round(aspect, 4))
         if self._ink.get(key) is None:
             self._sync(st)
@@ -197,17 +252,16 @@ class SurfaceRenderer:
         return project
 
 
-def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False):
-    """Lay out title, surface and colour bar on a W x H px canvas at *ppi*."""
+def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False, lock=None):
+    """Lay out title, surface and colour bar on a W x H px canvas at *ppi*.
+
+    *lock* (a dict) holds an animation's layout still: the first frame stores it there
+    and later frames reuse it. Its optional 'samples' (other frames' data) widen the
+    surface's box to cover them too.
+    """
     data = renderer.data
     pt = ppi / 72.0
-    fam = st["font"]
-
-    def font(scale=1.0):
-        f = QFont(fam)
-        f.setPixelSize(max(1, round(st["size"] * scale * pt)))
-        return f
-
+    font = partial(figure_font, st, pt)
     black = QColor("#000000")
     axis_pen = QPen(black, st["axis"] * pt)
     tick_len, gap, m = 3.5 * pt, 2.5 * pt, 5 * pt
@@ -222,11 +276,14 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
         top += title_h + m
 
     z = data["z_3d"]
-    lo, hi = float(z.min()), float(z.max())
+    lo, hi = renderer.levels()
+    raw, href = renderer.raw, renderer.height_ref()
+    # Raw numbers can be far from 1, so they get their own ticks and significant-digit text.
+    fmt = format_raw if raw else (lambda v: f"{v:g}")
     bar_w = 0.0
     if st["colorbar"]:
-        bar_ticks = _nice_ticks(lo, hi, 5)
-        label_w = max(fm.horizontalAdvance(f"{v:g}") for v in bar_ticks)
+        bar_ticks = raw_ticks(lo, hi, 5) if raw else nice_ticks(lo, hi, 5)
+        label_w = max(fm.horizontalAdvance(fmt(v)) for v in bar_ticks)
         bar_w = 9 * pt + tick_len + gap + label_w + m
         if st["cbar"].strip():
             bar_w += _html_doc(st["cbar"], font()).size().height() + gap
@@ -235,7 +292,17 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
     sep = 4 * gap if st["colorbar"] else 0.0
     area = QRectF(m, top, W - 2 * m - bar_block - sep, H - top - m)
     aspect = area.width() / max(area.height(), 1.0)
-    fx0, fy0, fx1, fy1 = renderer.ink_box(st, aspect)
+    if lock is not None and "box" in lock:
+        box = lock["box"]
+    else:
+        box = renderer.ink_box(st, aspect)
+        if lock is not None:
+            for other in lock.get("samples", ()):
+                b = renderer.ink_box(st, aspect, other)
+                box = (min(box[0], b[0]), min(box[1], b[1]), max(box[2], b[2]),
+                       max(box[3], b[3]))
+            lock["box"] = box
+    fx0, fy0, fx1, fy1 = box
     fw, fh = fx1 - fx0, fy1 - fy0
 
     def layout(T):
@@ -312,7 +379,7 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
             mid = (a + b) / 2
             out = unit_dir(centre, mid)
             extent = 0.0
-            for v in _nice_ticks(float(values[0]), float(values[-1]), 5):
+            for v in ratio_ticks(float(values[0]), float(values[-1]), 5):
                 u = float(renderer.unit([v], values)[0])
                 if corner is not None and abs(u - corner) < 1e-6:
                     continue
@@ -349,14 +416,14 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
                 p.setPen(axis_pen)
                 p.drawLine(base, tip)
                 widest = 0.0
-                for v in _nice_ticks(0.0, 1.0, 5):
-                    q = P(cx, cy, v * st["zscale"])
+                for v in (raw_ticks(0.0, href, 5) if raw else nice_ticks(0.0, 1.0, 5)):
+                    q = P(cx, cy, v / href * st["zscale"])
                     if q is None:
                         continue
                     p.drawLine(q, q + QPointF(side * tick_len, 0))
                     if v == 0:
                         continue  # the floor corner already carries a floor-axis label
-                    text = f"{v:g}"
+                    text = fmt(v)
                     tw = fm.horizontalAdvance(text)
                     widest = max(widest, tw)
                     x0 = q.x() - tick_len - gap - tw if side < 0 else q.x() + tick_len + gap
@@ -376,27 +443,63 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
             ub = renderer.unit(tx, data["x_3d"])
             uc = renderer.unit(ty, data["y_3d"])
             label_font = font(0.75)
-            for k in range(len(tx)):
-                q = P(float(ub[k]), float(uc[k]), float(z[bi[k], ci[k]]) * st["zscale"])
-                if q is None:
-                    continue
-                if st["markers"]:
-                    p.setPen(QPen(black, 0.5 * pt))
-                    p.setBrush(QColor("#ffffff"))
-                    r = 2.5 * pt
-                    p.drawEllipse(q, r, r)
-                    p.setBrush(Qt.NoBrush)
-                if st["labels"] != "None":
+            rad = 2.5 * pt
+            pts = [P(float(ub[k]), float(uc[k]), float(z[bi[k], ci[k]]) / href * st["zscale"])
+                   for k in range(len(tx))]
+            dots = [QRectF(q.x() - rad, q.y() - rad, 2 * rad, 2 * rad)
+                    if q is not None and st["markers"] else None for q in pts]
+            # Place the labels first: how each marker looks depends on whether it got one.
+            # Up-right first, then the other corners; never over another label, another
+            # triad's marker or an axis label. Triads come best first, so any left out
+            # are the less consonant ones.
+            boxes = [None] * len(pts)
+            if st["labels"] != "None":
+                for k, q in enumerate(pts):
+                    if q is None:
+                        continue
                     text = triad_figure_label(tx[k], ty[k], st["labels"], newline="<br>")
                     doc = _html_doc(text, label_font)
                     s = doc.size()
-                    box = QRectF(q.x() + 3 * pt, q.y() - s.height() - 2 * pt, s.width(), s.height())
-                    p.fillRect(box.adjusted(-pt, 0, pt, 0), QColor(255, 255, 255, 215))
-                    mark(box.adjusted(-pt, 0, pt, 0))
-                    p.save()
-                    p.translate(box.topLeft())
-                    doc.drawContents(p)
-                    p.restore()
+                    w_, h_, gap_ = s.width(), s.height(), 3 * pt
+                    spots = [QRectF(q.x() + gap_, q.y() - h_ - 2 * pt, w_, h_),
+                             QRectF(q.x() - gap_ - w_, q.y() - h_ - 2 * pt, w_, h_),
+                             QRectF(q.x() + gap_, q.y() + 2 * pt, w_, h_),
+                             QRectF(q.x() - gap_ - w_, q.y() + 2 * pt, w_, h_)]
+                    blocks = drawn + [d for j, d in enumerate(dots) if d is not None and j != k]
+                    box = next((b for b in spots
+                                if not any(b.adjusted(-pt, 0, pt, 0).intersects(r)
+                                           for r in blocks)), None)
+                    if box is not None:
+                        drawn.append(box.adjusted(-pt, 0, pt, 0))
+                        boxes[k] = (box, doc)
+            # When some labels didn't fit, unlabelled markers shrink and fade, so it's
+            # clear which markers the labels belong to.
+            partial = st["labels"] != "None" and any(
+                b is None for b, q in zip(boxes, pts) if q is not None)
+            if st["markers"]:
+                for k, q in enumerate(pts):
+                    if q is None:
+                        continue
+                    full = not partial or boxes[k] is not None
+                    p.setPen(QPen(black, 0.5 * pt))
+                    p.setBrush(QColor("#ffffff") if full else QColor(255, 255, 255, 90))
+                    p.drawEllipse(q, rad if full else 0.7 * rad, rad if full else 0.7 * rad)
+                    p.setBrush(Qt.NoBrush)
+            for k, q in enumerate(pts):
+                if boxes[k] is None:
+                    continue
+                box, doc = boxes[k]
+                if partial and st["markers"]:
+                    ends = leader_line(q, box, rad)
+                    if ends is not None:
+                        p.setPen(QPen(QColor("#ffffff"), 0.5 * pt))
+                        p.drawLine(*ends)
+                p.fillRect(box.adjusted(-pt, 0, pt, 0), QColor(255, 255, 255, 215))
+                mark(box.adjusted(-pt, 0, pt, 0))
+                p.save()
+                p.translate(box.topLeft())
+                doc.drawContents(p)
+                p.restore()
 
     probe = QImage(1, 1, QImage.Format_ARGB32)
 
@@ -414,18 +517,24 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
 
     # Labels overhang the surface by roughly fixed amounts; shrink the target by
     # that overhang so surface + labels fill the area, then re-check once.
-    T = QRectF(area)
-    for _ in range(2):
-        D = layout(T)[0]
-        C = measure(layout(T))
-        T = area.adjusted(D.left() - C.left(), D.top() - C.top(),
-                          D.right() - C.right(), D.bottom() - C.bottom())
-        if T.width() < 0.3 * area.width() or T.height() < 0.3 * area.height():
-            T = QRectF(area)
-            break
-    L = layout(T)
+    if lock is not None and "T" in lock:
+        T, C = lock["T"], lock["C"]
+        L = layout(T)
+    else:
+        T = QRectF(area)
+        for _ in range(2):
+            L = layout(T)
+            D, C = L[0], measure(L)
+            T = area.adjusted(D.left() - C.left(), D.top() - C.top(),
+                              D.right() - C.right(), D.bottom() - C.bottom())
+            if T.width() < 0.3 * area.width() or T.height() < 0.3 * area.height():
+                T = QRectF(area)
+                break
+        L = layout(T)
+        C = measure(L)
+        if lock is not None:
+            lock["T"], lock["C"] = QRectF(T), QRectF(C)
     D, Wv, Hv, _ = L
-    C = measure(L)
 
     group = C.width() + sep + bar_block
     shift_x = m + max(0.0, (W - 2 * m - group) / 2) - C.left()
@@ -452,10 +561,11 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False)
         p.setFont(tick_font)
         p.drawRect(bar)
         widest = 0.0
-        for v in _nice_ticks(lo, hi, 5):
-            yv = bar.bottom() - (v - lo) / max(hi - lo, 1e-12) * bar.height()
+        span = (hi - lo if hi > lo else 1.0) if raw else max(hi - lo, 1e-12)
+        for v in bar_ticks:
+            yv = bar.bottom() - (v - lo) / span * bar.height()
             p.drawLine(QPointF(bar.right(), yv), QPointF(bar.right() + tick_len, yv))
-            text = f"{v:g}"
+            text = fmt(v)
             tw = fm.horizontalAdvance(text)
             widest = max(widest, tw)
             p.drawText(QRectF(bar.right() + tick_len + gap, yv - th / 2, tw, th),
@@ -480,13 +590,15 @@ class SurfaceEditor(FigureEditor):
     """Figure editor for the 3D surface: a snapshot at the on-screen angle,
     with every label, the colour bar and the styling editable on top."""
 
-    def __init__(self, renderer, data, state, parent=None):
+    def __init__(self, renderer, data, state, parent=None, **sweep):
+        """*sweep* holds FigureEditor's animation arguments (sweep_setup, sweep, ...)."""
         self._renderer = renderer
         self._preview = None
-        super().__init__("surface", data, state, parent)
+        self._lock = None
+        super().__init__("surface", data, state, parent, **sweep)
 
     def _build_form(self, form, section):
-        section("TEXT")
+        text_card = section("TEXT")
         form.addRow("Title", self._line("title"))
         form.addRow("B axis", self._line("xlabel"))
         form.addRow("C axis", self._line("ylabel"))
@@ -494,7 +606,7 @@ class SurfaceEditor(FigureEditor):
         form.addRow("Colour bar", self._line("cbar"))
         self._rich_text_tip(form)
 
-        section("STYLE")
+        self._opening_cards = (text_card, section("STYLE"))
         form.addRow("Font", self._combo("font", FIG_FONTS))
         form.addRow("Font size (pt)", self._num("size", 5, 24, 0.5, 1))
         form.addRow("Axes (pt)", self._num("axis", 0.1, 4, 0.1, 2))
@@ -517,29 +629,48 @@ class SurfaceEditor(FigureEditor):
         note.setObjectName("hint")
         note.setWordWrap(True)
         form.addRow(note)
+        if self._has_anim:
+            self._animation_rows(form, section)
 
     def _rebuild(self):
         if self._preview is None:
             self._preview = QLabel()
             self.canvas.setWidget(self._preview)
         st = self.state
+        self._renderer.set_data(self._preview_data())
         W, H = round(st["width"] * SCREEN_DPI), round(st["height"] * SCREEN_DPI)
         # Render at the screen's physical pixel density so scaled displays stay sharp.
         dpr = self.devicePixelRatioF()
-        image = QImage(round(W * dpr), round(H * dpr), QImage.Format_ARGB32)
-        image.fill(QColor("#ffffff"))
-        p = QPainter(image)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        try:
-            paint_surface_figure(p, self._renderer, st, image.width(), image.height(),
-                                 SCREEN_DPI * dpr, final=True)
-        finally:
-            p.end()
+        w, h = round(W * dpr), round(H * dpr)
+        image = paint_image(w, h, lambda p: paint_surface_figure(
+            p, self._renderer, st, w, h, SCREEN_DPI * dpr, final=True), smooth=False)
         image.setDevicePixelRatio(dpr)
-        self._preview.setPixmap(QPixmap.fromImage(image))
-        self._preview.setFixedSize(W, H)
-        self.msg.setText(f"Actual size preview \u00b7 {st['width']:g} \u00d7 {st['height']:g} in")
+
+        def show():
+            self._preview.setPixmap(QPixmap.fromImage(image))
+            self._preview.setFixedSize(W, H)
+
+        self._swap_preview(show)
+        self._show_size()
 
     def _write(self, path):
+        self._renderer.set_data(self._preview_data())
         render_surface_figure(self._renderer, self.state, path)
+
+    def _prepare_frames(self):
+        # One layout for every frame, sized to fit the surface across the whole sweep.
+        sw = self.anim.sweep
+        self._lock = {"samples": [self.anim.frame("surface", t)
+                                  for t in np.linspace(0.0, sw.duration, 5)]}
+
+    def _finish_frames(self):
+        self._lock = None
+        self._renderer.set_data(self._preview_data())
+
+    def _frame_image(self, data, st, ppi, text):
+        cap = caption_height(st, ppi, text)
+        W, H = round(st["width"] * ppi), round(st["height"] * ppi) - cap
+        self._renderer.set_data(data)
+        image = paint_image(W, H, lambda p: paint_surface_figure(
+            p, self._renderer, st, W, H, ppi, final=True, lock=self._lock), smooth=False)
+        return add_caption(image, st, ppi, text, cap)
