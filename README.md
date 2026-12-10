@@ -26,7 +26,6 @@ The main version is the **`dissonance`** package, launched with **`dissonance_st
 | Action | Input |
 |--------|-------|
 | Play Audio | Click a plot or interval |
-| Glide | Press and drag on the curve or heatmap |
 | Pan | Shift-drag |
 | Zoom | Scroll wheel |
 | Replay the last sound | Space |
