@@ -170,7 +170,7 @@ PICK_SPACING = 4                # between an endpoint's edit and its piano butto
 PARAM_TIP = ("Amplitude moves the partial's amplitude.\n"
              "Pitch moves the partial's frequency ratio.\n"
              "Fundamental moves the fundamental (Hz) under every voice; Voice and Partial "
-             "don't apply.")
+             "don't apply")
 
 
 class SweepForm(QWidget):
@@ -182,9 +182,12 @@ class SweepForm(QWidget):
     changed = Signal()          # any setting edited, after validating
     submitted = Signal()        # Return pressed in a field
 
-    def __init__(self, field_width=96, parent=None):
+    def __init__(self, field_width=96, parent=None, params=PARAMS, fixed_voice=None):
         super().__init__(parent)
         self.setObjectName("plain")
+        self._params = tuple(params)
+        if not self._params or any(param not in PARAMS for param in self._params):
+            raise ValueError("Sweep parameters must be selected from PARAMS")
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(9)
@@ -193,9 +196,14 @@ class SweepForm(QWidget):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
         self.voice = Segmented(["A", "B", "C"], height=30)
+        voice_rows = []
         self.partial = DropDownCombo()
-        self.param = Segmented(["Amplitude", "Pitch", "Fundamental"], height=30)
-        self.param.setToolTip(PARAM_TIP)
+        labels = {"amp": "Amplitude", "freq": "Pitch", "ref": "Fundamental"}
+        self.param = Segmented([labels[param] for param in self._params], height=30)
+        self.param.setToolTip(
+            PARAM_TIP if "ref" in self._params else
+            "Amplitude moves the partial's amplitude.\n"
+            "Pitch moves the partial's frequency ratio")
         self._partial_rows = []     # (label, control) for Voice and Partial
         for r, (text, w) in enumerate((("Voice", self.voice), ("Partial", self.partial),
                                        ("Change", self.param))):
@@ -205,6 +213,14 @@ class SweepForm(QWidget):
             grid.addWidget(w, r, 1)
             if w is not self.param:
                 self._partial_rows += [label, w]
+            if w is self.voice:
+                voice_rows += [label, w]
+        if fixed_voice is not None:
+            if fixed_voice not in range(3):
+                raise ValueError("Fixed voice must be 0, 1, or 2")
+            self.voice.setCurrentIndex(fixed_voice, animate=False)
+            for w in voice_rows:
+                w.hide()
         grid.setColumnStretch(1, 1)
         col.addLayout(grid)
 
@@ -271,7 +287,7 @@ class SweepForm(QWidget):
     def setSweep(self, sweep):
         self._block(True)
         self.voice.setCurrentIndex(sweep.voice, animate=False)
-        self._param_index = PARAMS.index(sweep.param)
+        self._param_index = self._params.index(sweep.param)
         self.param.setCurrentIndex(self._param_index, animate=False)
         self._fill_partials(sweep.partial)
         for f, v in ((self.f_from, sweep.start), (self.f_to, sweep.end),
@@ -307,7 +323,7 @@ class SweepForm(QWidget):
 
     def validate(self):
         """Read the controls into a Sweep, flagging what's wrong; emits changed."""
-        param = PARAMS[self.param.currentIndex()]
+        param = self._params[self.param.currentIndex()]
         amp, ref = param == "amp", param == "ref"
         bad, problem, values = [], None, []
         for f in (self.f_from, self.f_to):
@@ -454,7 +470,7 @@ class SweepForm(QWidget):
     def _show_param(self):
         """Label the fields with the chosen parameter's units, and grey out Voice and
         Partial for the fundamental, which they don't apply to."""
-        ref = self._param_index == 2
+        ref = self._params[self._param_index] == "ref"
         for f, text in ((self.f_from, "FROM"), (self.f_to, "TO")):
             f.findChild(QLabel).setText(f"{text} Hz" if ref else text)
         self.f_rate.findChild(QLabel).setText("RATE Hz/s" if ref else "RATE /s")
@@ -495,7 +511,7 @@ class SweepForm(QWidget):
 
 
 SHARED_SCALE_TIP = ("On: one scale for the whole sweep, so the curve rises and falls with "
-                    "it.\nOff: every frame is scaled to its own peak, as everywhere else.")
+                    "it.\nOff: every frame is scaled to its own peak, as everywhere else")
 
 
 class SweepPopover(Popover):

@@ -28,6 +28,8 @@ from .music import ratio_to_interval_name
 from .scale import layout_name_rows, place_name_boxes, ScaleStore
 from .scale_panel import ScaleControls
 from .plots import nice_ticks, RatioAxis, SmoothImageItem
+from .sweep import PARAM_NAMES
+from .spectrum import WaveformPreview
 from .sweep_panel import Scrubber, SHARED_SCALE_TIP, SweepForm
 from .widgets import (Button, Card, crossfade, DropDownCombo, line_edit_height, NoWheelCombo,
                       SmoothScroller)
@@ -55,6 +57,9 @@ FIGURE_DEFAULTS = {
     "curve": dict(title="", xlabel="Frequency Ratio",
                   ylabel="Sensory Dissonance (Normalized)", cbar="",
                   labels="Ratio", width=6.0, height=3.5),
+    "waveform": dict(title="", xlabel="Cycles",
+                     ylabel="Amplitude", width=6.0, height=2.8,
+                     wave_only=False, cycles=3),
     "heatmap": dict(title="", xlabel="Voice B Ratio  (B / A)",
                     ylabel="Voice C Ratio  (C / A)",
                     cbar="Sensory Dissonance (Normalized)",
@@ -307,8 +312,8 @@ def make_figure(kind, data, st, ppi):
         ax.tickValues = without_corners
 
     # Ratio axes (not the curve's dissonance axis) label at most three decimals.
-    ratio_axes = {"bottom": RatioAxis("bottom")}
-    if kind != "curve":
+    ratio_axes = {} if kind == "waveform" else {"bottom": RatioAxis("bottom")}
+    if kind == "heatmap":
         ratio_axes["left"] = RatioAxis("left")
     w = pg.PlotWidget(background="w", axisItems=ratio_axes)
     w.setFixedSize(round(st["width"] * ppi), round(st["height"] * ppi))
@@ -321,7 +326,13 @@ def make_figure(kind, data, st, ppi):
     m = round(5 * pt)
     pi.layout.setContentsMargins(m, m, m, m)
 
+    wave_only = kind == "waveform" and st.get("wave_only", False)
+    if wave_only:
+        pi.layout.setContentsMargins(0, 0, 0, 0)
     for name in ("left", "bottom", "top", "right"):
+        if wave_only:
+            pi.hideAxis(name)
+            continue
         if name in ("top", "right"):
             if not st["frame"]:
                 pi.hideAxis(name)
@@ -332,18 +343,41 @@ def make_figure(kind, data, st, ppi):
         skip_origin_tick(ax, ends=st["frame"])
         ax.setGrid(int(0.2 * 255) if st["grid"] and name in ("left", "bottom") else False)
 
-    for name, key in (("bottom", "xlabel"), ("left", "ylabel")):
-        if st[key].strip():
-            pi.setLabel(name, st[key], **css)
-        else:
-            pi.getAxis(name).showLabel(False)
-    if st["title"].strip():
+    if not wave_only:
+        for name, key in (("bottom", "xlabel"), ("left", "ylabel")):
+            if st[key].strip():
+                pi.setLabel(name, st[key], **css)
+            else:
+                pi.getAxis(name).showLabel(False)
+    if st["title"].strip() and not wave_only:
         tpx = max(1, round(st["size"] * 1.15 * pt))
         pi.setTitle(f"<span style='font-family:{fam}'>{st['title']}</span>",
                     color=black, size=f"{tpx}px")
         # pyqtgraph pins the title row at 30 px regardless of font size.
         pi.titleLabel.setMaximumHeight(tpx * 1.8)
         pi.layout.setRowFixedHeight(0, tpx * 1.8)
+
+    if kind == "waveform":
+        samples = np.asarray(data["samples"], dtype=float)
+        if samples.ndim != 1 or samples.size < 2 or not np.isfinite(samples).all():
+            raise ValueError("Waveform export requires at least two finite samples")
+        cycles = float(st["cycles"])
+        if not np.isfinite(cycles) or cycles <= 0:
+            raise ValueError("Waveform cycles must be positive and finite")
+        x = np.linspace(0.0, cycles, samples.size)
+        if not wave_only:
+            guide = pg.InfiniteLine(
+                pos=0.0, angle=0, movable=False,
+                pen=pg.mkPen("#888888", width=0.6 * pt, style=Qt.DashLine))
+            pi.addItem(guide)
+        pi.plot(x, samples, pen=pg.mkPen(black, width=st["line"] * pt))
+        limit = data.get("amplitude_limit")
+        limit = float(np.max(np.abs(samples))) if limit is None else float(limit)
+        limit = limit if np.isfinite(limit) and limit > 0 else 1.0
+        limit *= 1.05
+        pi.setYRange(-limit, limit, padding=0)
+        pi.setXRange(0.0, cycles, padding=0)
+        return w
 
     if kind == "curve":
         r, d = data["ratios_2d"], data["diss_2d"]
@@ -641,6 +675,62 @@ class _SideForm:
         self._column.addStretch(1)
 
 
+class WaveformFrameSource:
+    def __init__(self, sweep, spectrum, cycles=3):
+        self.sweep, self.spectrum = sweep, spectrum
+        self.cycles = cycles
+        amps = list(spectrum["amp"])
+        if sweep.param == "amp":
+            i = sweep.partial
+            amps[i] = max(abs(amps[i]), abs(sweep.start), abs(sweep.end))
+        self.amplitude_limit = sum(abs(amp) for amp in amps)
+
+    def set_cycles(self, cycles):
+        self.cycles = int(cycles)
+
+    def frame(self, _kind, t):
+        freqs = list(self.spectrum["freq"])
+        amps = list(self.spectrum["amp"])
+        value = self.sweep.value_at(t)
+        if self.sweep.param == "amp":
+            amps[self.sweep.partial] = value
+        else:
+            freqs[self.sweep.partial] = value
+        return {
+            "samples": WaveformPreview.samples_for(
+                freqs, amps, normalize=False, cycles=self.cycles),
+            "amplitude_limit": self.amplitude_limit,
+        }
+
+
+class WaveformSweepSetup:
+    params = ("amp", "freq")
+
+    def __init__(self, spectrum, voice):
+        self.fixed_voice = voice
+        self.spectra = [None, None, None]
+        self.spectra[voice] = {
+            "freq": list(spectrum["freq"]),
+            "amp": list(spectrum["amp"]),
+        }
+
+    def problem(self, sweep):
+        if sweep.voice != self.fixed_voice:
+            return f"Waveform sweep must target voice {'ABC'[self.fixed_voice]}"
+        if sweep.param not in self.params:
+            return "Waveform sweeps can change amplitude or pitch"
+        spectrum = self.spectra[self.fixed_voice]
+        if not 0 <= sweep.partial < len(spectrum["freq"]):
+            return f"Voice {'ABC'[self.fixed_voice]} has no valid partials"
+        return None
+
+    def source(self, sweep, _shared):
+        problem = self.problem(sweep)
+        if problem:
+            raise ValueError(problem)
+        return WaveformFrameSource(sweep, self.spectra[self.fixed_voice])
+
+
 class FigureEditor(QDialog):
     """Live, true-size preview of a paper figure with editable text and style.
 
@@ -852,18 +942,20 @@ class FigureEditor(QDialog):
 
     def _build_form(self, form, section):
         curve = self.kind == "curve"
+        waveform = self.kind == "waveform"
+        line_plot = curve or waveform
         text_card = section("TEXT")
         form.addRow("Title", self._line("title"))
         form.addRow("X axis", self._line("xlabel"))
         form.addRow("Y axis", self._line("ylabel"))
-        if not curve:
+        if not line_plot:
             form.addRow("Colour bar", self._line("cbar"))
         self._rich_text_tip(form)
 
         self._opening_cards = (text_card, section("STYLE"))
         form.addRow("Font", self._combo("font", FIG_FONTS))
         form.addRow("Font size (pt)", self._num("size", 5, 24, 0.5, 1))
-        if curve:
+        if line_plot:
             form.addRow("Line (pt)", self._num("line", 0.1, 6, 0.1, 2))
         form.addRow("Axes (pt)", self._num("axis", 0.1, 4, 0.1, 2))
         form.addRow("Ticks", self._combo("ticks_in", [("Inside", True), ("Outside", False)]))
@@ -874,13 +966,17 @@ class FigureEditor(QDialog):
             form.addRow(self._check("markers", "Mark minima"))
             form.addRow("Minima labels", self._combo(
                 "labels", [(m, m) for m in FIG_LABEL_MODES]))
-        else:
+        elif not waveform:
             form.addRow("Colour map", self._combo("cmap", FIG_CMAPS))
             form.addRow(self._check("contours", "Contour lines"))
             form.addRow(self._check("square", "Equal axis scaling"))
             form.addRow(self._check("markers", "Mark best triads"))
             form.addRow("Triad labels", self._combo(
                 "labels", [(m, m) for m in FIG_LABEL_MODES]))
+        else:
+            form.addRow(self._check("wave_only", "Wave shape only (hide axes and labels)"))
+            section("RANGE")
+            form.addRow("Cycles", self._num("cycles", 1, 20, 1, 0))
 
         if curve:
             self._scale_rows(form, section)
@@ -949,13 +1045,17 @@ class FigureEditor(QDialog):
             form.addRow(self.anim_info)
             self._update_anim_info()
             return
-        self.sweep_form = SweepForm(field_width=80)
+        options = {}
+        if isinstance(self._setup, WaveformSweepSetup):
+            options.update(params=self._setup.params, fixed_voice=self._setup.fixed_voice)
+        self.sweep_form = SweepForm(field_width=80, **options)
         self.sweep_form.partial.setSizeAdjustPolicy(
             DropDownCombo.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.sweep_form.partial.setMinimumContentsLength(12)
         self.sweep_form.note.setWordWrap(True)
         self.sweep_form.setSpectra(self._setup.spectra)
-        self.sweep_form.setFundamental(self._setup.ref)
+        if not isinstance(self._setup, WaveformSweepSetup):
+            self.sweep_form.setFundamental(self._setup.ref)
         start = self._start_sweep
         if start is not None:
             self.sweep_form.setSweep(start)
@@ -997,6 +1097,13 @@ class FigureEditor(QDialog):
 
     def _set(self, key, value):
         self.state[key] = value
+        if self.kind == "waveform" and key == "cycles":
+            if "freq" in self.data and "amp" in self.data:
+                self.data["samples"] = WaveformPreview.samples_for(
+                    self.data["freq"], self.data["amp"], normalize=False, cycles=value)
+            if isinstance(self.anim, WaveformFrameSource):
+                self.anim.set_cycles(value)
+            self._frame = (None, None)
         self._timer.start()
 
     def _line(self, key):
@@ -1126,7 +1233,11 @@ class FigureEditor(QDialog):
     def _save(self):
         if not self._valid():
             return
-        path = self._save_path("Save figure", f"dissonance_{self.kind}", self.state["fmt"],
+        stem = f"dissonance_{self.kind}"
+        if self.kind == "waveform":
+            voice = str(self.data.get("voice", "A")).lower()
+            stem = f"dissonance_waveform_voice_{voice}"
+        path = self._save_path("Save figure", stem, self.state["fmt"],
                                FIG_FORMATS)
         if not path:
             return
@@ -1172,10 +1283,12 @@ class FigureEditor(QDialog):
                 self._t = min(max(f, 0.0), 1.0) * sweep.duration
             self._t = min(max(self._t, 0.0), sweep.duration)
             self.anim = self._setup.source(sweep, self.chk_shared.isChecked())
+            if isinstance(self.anim, WaveformFrameSource):
+                self.anim.set_cycles(self.state["cycles"])
             # A caption still at the old sweep's default follows the new sweep.
-            if old is not None and self.state.get("anim_caption") == old.caption():
+            if old is not None and self.state.get("anim_caption") == self._sweep_caption(old):
                 caption = self._widgets["anim_caption"]
-                caption.setText(sweep.caption())
+                caption.setText(self._sweep_caption(sweep))
                 caption.setCursorPosition(0)
         else:
             self.anim = None
@@ -1189,6 +1302,12 @@ class FigureEditor(QDialog):
         self._update_anim_info()
         if not initial:
             self._timer.start()
+
+    def _sweep_caption(self, sweep):
+        if isinstance(self._setup, WaveformSweepSetup):
+            return (f"Partial {sweep.partial + 1} {PARAM_NAMES[sweep.param]} "
+                    "= {value}")
+        return sweep.caption()
 
     def _on_frame(self, *_):
         if self.anim is None:
@@ -1244,7 +1363,7 @@ class FigureEditor(QDialog):
 
     def _palette_colors(self, st):
         """Colours a GIF's palette must keep: the whole colour map, for heatmaps and surfaces."""
-        if self.kind == "curve":
+        if self.kind in ("curve", "waveform"):
             return None
         return pg.colormap.get(st["cmap"]).map(np.linspace(0, 1, 256), mode="byte")[:, :3]
 

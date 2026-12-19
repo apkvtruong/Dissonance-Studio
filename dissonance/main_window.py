@@ -20,8 +20,8 @@ from . import theme
 from .animation import ANIMATION_DEFAULTS
 from .audio import AudioEngine, PLAY_STYLES, synthesize_multi, write_wav
 from .chordlist import chord_ratios, ChordListPage, ChordListStore
-from .export import (FIGURE_COMMON, FIGURE_DEFAULTS, FigureEditor, reveal_in_folder,
-                     safe_filename)
+from .export import (FIGURE_COMMON, FIGURE_DEFAULTS, FigureEditor, WaveformSweepSetup,
+                     reveal_in_folder, safe_filename)
 from .model import best_triads, MAX_GRID
 from .music import (DEFAULT_REF, describe_freq, exact_hz, format_hz, format_ratio, note_text,
                     parse_hz, parse_ratio, parse_ratios, RATIO_HELP, ratio_to_cents,
@@ -36,7 +36,7 @@ from .scale import kbm_text, scala_text, ScaleStore, toggle_degree
 from .scale_panel import ScalePopover
 from .scale_player import ScalePlayer
 from .results import DetailPanel, ResultList
-from .spectrum import PresetPopover, SpectrumCard
+from .spectrum import PresetPopover, SpectrumCard, WaveformPreview
 from .surface import HAS_GL, SurfaceView
 from .surface_export import (SURFACE_CAMERA_KEYS, SURFACE_DEFAULTS, SurfaceEditor,
                              SurfaceRenderer)
@@ -427,6 +427,7 @@ class MainWindow(QMainWindow):
         for card in self._cards():
             card.playRequested.connect(self._play_card)
             card.saveRequested.connect(self._open_preset_popover)
+            card.waveformExportRequested.connect(self._export_waveform)
             card.recordingRequested.connect(self._open_recording)
             card.deleteRequested.connect(self._delete_preset)
             card.sourceChanged.connect(self._label_voice_tabs)
@@ -560,7 +561,7 @@ class MainWindow(QMainWindow):
         scale_row.addWidget(self.btn_scale_menu)
         head.addLayout(scale_row)
         self.btn_export = Button("Save figure\u2026", "ph.image",
-                                 tooltip="Open the figure editor for a publication-ready export")
+                                 tooltip="Export an image of the current figure")
         self.btn_export.clicked.connect(self._export_figure)
         head.addWidget(self.btn_export)
         self.btn_reset_view = Button("Reset view", "ph.arrow-counter-clockwise")
@@ -1239,7 +1240,7 @@ class MainWindow(QMainWindow):
         shown = self.reference.surface(xmax) if self.reference is not None else None
         self.surface_view.setReference(*(shown if shown is not None else (None, None, None)))
 
-    SCALE_TIP = "Turn the scale overlay and keyboard playing on or off."
+    SCALE_TIP = "Turn the scale overlay and keyboard playing on or off"
     SCALE_MENU_TIP = "Scale settings: choose the scale drawn on the curve"
     SCALE_MENU_GAP = 2
     PIN_TIP = ("Pin the current curve and surface as a fixed reference to compare against. "
@@ -2223,6 +2224,40 @@ class MainWindow(QMainWindow):
         skip = ("xmin", "xmax", "ymax", "shading", "anim_caption", "label_off",
                 "label_on", "scale_degrees") + SURFACE_CAMERA_KEYS
         self._fig_state[kind] = {k: v for k, v in editor.state.items() if k not in skip}
+        self._figure_saved(editor)
+
+    def _export_waveform(self, card):
+        spectrum = card.get_spectrum()
+        if spectrum is None:
+            self._status(f"Fix voice {card.letter}'s spectrum before exporting its waveform",
+                         "RED", "input-error")
+            return
+        key = f"waveform_{card.letter}"
+        title = f"{card.combo.currentText()} waveform"
+        st = {**FIGURE_COMMON, **FIGURE_DEFAULTS["waveform"], "title": title}
+        st.update(self._fig_state.get(key, {}))
+        cycles = int(st["cycles"])
+        samples = WaveformPreview.samples_for(
+            spectrum["freq"], spectrum["amp"], normalize=False, cycles=cycles)
+        if samples is None:
+            self._status(f"Voice {card.letter} has no waveform to export", "RED",
+                         "input-error")
+            return
+        for key_name, value in ANIMATION_DEFAULTS.items():
+            st.setdefault(key_name, value)
+        st["anim_caption"] = "Partial 1 amplitude = {value}"
+        data = {
+            "samples": samples,
+            "voice": card.letter,
+            "freq": list(spectrum["freq"]),
+            "amp": list(spectrum["amp"]),
+        }
+        setup = WaveformSweepSetup(spectrum, "ABC".index(card.letter))
+        editor = FigureEditor("waveform", data, st, parent=self,
+                              sweep_setup=setup)
+        style_title_bar(editor)
+        editor.exec()
+        self._fig_state[key] = dict(editor.state)
         self._figure_saved(editor)
 
     def _figure_saved(self, editor):

@@ -231,7 +231,7 @@ class ChordRow(QWidget):
         self.number = 1
         self.setToolTip("Dissonance on the same 0\u20131 scale as the curve (two notes) or "
                         "the triad surface (three notes),\nfor this chord's own timbre and "
-                        "fundamental and the current MAX RATIO and 3D STEP.")
+                        "fundamental and the current MAX RATIO and 3D STEP")
         self.setFixedHeight(self.H)
         self.setMouseTracking(True)     # to show the hand cursor only over the grip
         self._hover = Tween(self, 0.0, 140, self.update)

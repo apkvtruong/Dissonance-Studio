@@ -55,7 +55,7 @@ class ScaleControls(QWidget):
         self.combo = PresetCombo()
         self.combo.setFixedWidth(width)
         self.combo.setToolTip("Only the chosen scale's ratios are drawn; nothing repeats "
-                              "at the octave.")
+                              "at the octave")
         self.combo.deleteRequested.connect(self._delete)
         col.addWidget(self.combo)
 
@@ -90,7 +90,7 @@ class ScaleControls(QWidget):
         self.f_custom.edit.setPlaceholderText("1, 9/8, 1.25, 702c")
         self.f_custom.edit.setToolTip(
             "Comma-separated notes as ratios (1.5 or 3/2) or cents (702c). Each note is "
-            "labelled with its nearest interval.")
+            "labelled with its nearest interval")
         self.f_custom.edit.textEdited.connect(lambda _: self._apply())
         col.addWidget(self.f_custom)
 

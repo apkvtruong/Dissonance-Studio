@@ -34,19 +34,27 @@ class WaveformPreview(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     @staticmethod
-    def samples_for(freqs, amps, count=SAMPLE_COUNT):
+    def samples_for(freqs, amps, count=None, normalize=True, cycles=3):
         if not freqs or len(freqs) != len(amps):
             return None
-        scale = max((abs(float(amp)) for amp in amps), default=0.0)
-        if scale == 0.0:
+        cycles = float(cycles)
+        if not math.isfinite(cycles) or cycles <= 0:
+            raise ValueError("Cycles must be a positive finite number")
+        if count is None:
+            count = max(2, round(WaveformPreview.SAMPLE_COUNT * cycles / 3))
+        scale = max((abs(float(amp)) for amp in amps), default=0.0) if normalize else 1.0
+        if normalize and scale == 0.0:
             return np.zeros(count, dtype=float)
-        t = np.linspace(0.0, 3.0, count)
+        t = np.linspace(0.0, cycles, count)
         samples = np.zeros(count, dtype=float)
         for freq, amp in zip(freqs, amps):
             phase = np.remainder(float(freq) * t, 1.0)
             samples += (float(amp) / scale) * np.sin(2.0 * math.pi * phase)
-        peak = float(np.max(np.abs(samples)))
-        return samples / peak if peak > 0.0 else samples
+        if normalize:
+            peak = float(np.max(np.abs(samples)))
+            if peak > 0.0:
+                samples /= peak
+        return samples
 
     def setSpectrum(self, freqs, amps, valid=True, animate=False):
         samples = self.samples_for(freqs, amps) if valid else None
@@ -393,6 +401,7 @@ class SpectrumCard(QWidget):
 
     playRequested = Signal(object)
     saveRequested = Signal(object)
+    waveformExportRequested = Signal(object)
     recordingRequested = Signal(object)
     deleteRequested = Signal(str)
     sourceChanged = Signal()
@@ -449,6 +458,14 @@ class SpectrumCard(QWidget):
         self.btn_recording.setAccessibleName("Overtone Extraction")
         self.btn_recording.clicked.connect(lambda: self.recordingRequested.emit(self))
         top.addWidget(self.btn_recording, 0)
+        self.btn_waveform_export = Button(
+            icon="ph.image",
+            tooltip=f"Export a waveform image for voice {letter}")
+        self.btn_waveform_export.setAccessibleName(
+            f"Export waveform for voice {letter}")
+        self.btn_waveform_export.clicked.connect(
+            lambda: self.waveformExportRequested.emit(self))
+        top.addWidget(self.btn_waveform_export, 0)
         play_btn = Button(icon="ph.play-fill", kind="play")
         play_btn.setAccessibleName(f"Play voice {letter} alone")
         play_btn.clicked.connect(lambda: self.playRequested.emit(self))
