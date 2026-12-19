@@ -51,7 +51,7 @@ FIGURE_COMMON = dict(
     font="Times New Roman", size=9.0, line=1.0, axis=0.8, ticks_in=True,
     frame=False, grid=False, fill=False, markers=True, cmap="viridis",
     contours=True, square=False, dpi=600, fmt="pdf", xmin=0.9, xmax=2.3, ymax=0.0,
-    scale_overlay=True, scale_names=True,
+    scale_overlay=True, scale_names=True, hide_axes=False,
 )
 FIGURE_DEFAULTS = {
     "curve": dict(title="", xlabel="Frequency Ratio",
@@ -59,7 +59,7 @@ FIGURE_DEFAULTS = {
                   labels="Ratio", width=6.0, height=3.5),
     "waveform": dict(title="", xlabel="Cycles",
                      ylabel="Amplitude", width=6.0, height=2.8,
-                     wave_only=False, cycles=3),
+                     cycles=3),
     "heatmap": dict(title="", xlabel="Voice B Ratio  (B / A)",
                     ylabel="Voice C Ratio  (C / A)",
                     cbar="Sensory Dissonance (Normalized)",
@@ -326,11 +326,12 @@ def make_figure(kind, data, st, ppi):
     m = round(5 * pt)
     pi.layout.setContentsMargins(m, m, m, m)
 
-    wave_only = kind == "waveform" and st.get("wave_only", False)
-    if wave_only:
+    hide_axes = st.get("hide_axes", False)
+    waveform_axes_hidden = kind == "waveform" and hide_axes
+    if hide_axes:
         pi.layout.setContentsMargins(0, 0, 0, 0)
     for name in ("left", "bottom", "top", "right"):
-        if wave_only:
+        if hide_axes:
             pi.hideAxis(name)
             continue
         if name in ("top", "right"):
@@ -343,13 +344,13 @@ def make_figure(kind, data, st, ppi):
         skip_origin_tick(ax, ends=st["frame"])
         ax.setGrid(int(0.2 * 255) if st["grid"] and name in ("left", "bottom") else False)
 
-    if not wave_only:
+    if not hide_axes:
         for name, key in (("bottom", "xlabel"), ("left", "ylabel")):
             if st[key].strip():
                 pi.setLabel(name, st[key], **css)
             else:
                 pi.getAxis(name).showLabel(False)
-    if st["title"].strip() and not wave_only:
+    if st["title"].strip() and not waveform_axes_hidden:
         tpx = max(1, round(st["size"] * 1.15 * pt))
         pi.setTitle(f"<span style='font-family:{fam}'>{st['title']}</span>",
                     color=black, size=f"{tpx}px")
@@ -365,7 +366,7 @@ def make_figure(kind, data, st, ppi):
         if not np.isfinite(cycles) or cycles <= 0:
             raise ValueError("Waveform cycles must be positive and finite")
         x = np.linspace(0.0, cycles, samples.size)
-        if not wave_only:
+        if not waveform_axes_hidden:
             guide = pg.InfiniteLine(
                 pos=0.0, angle=0, movable=False,
                 pen=pg.mkPen("#888888", width=0.6 * pt, style=Qt.DashLine))
@@ -487,24 +488,24 @@ def make_figure(kind, data, st, ppi):
                             (0.5, 1.6), (0.5, -0.6)]))
         _place_labels_apart(w, pi, labels, dots, pt, leader="#ffffff")
 
-    bar = pg.ColorBarItem(colorMap=cmap, values=(lo, hi), interactive=False,
-                          width=max(4, round(9 * pt)))
-    bar.setImageItem(img, insert_in=pi)
-    for name in ("left", "top", "bottom"):
-        bar.getAxis(name).setPen(axis_pen)
-    style_axis(bar.axis)
-    # Same design as the surface figure's bar: about five round values, ticks pointing out.
-    bar.axis.setStyle(tickLength=round(3.5 * pt), maxTickLevel=0)
-    bar.axis.setTicks([[(v, f"{v:g}") for v in nice_ticks(lo, hi, 5)], []])
-    bar.axis.setWidth(None)
-    # Room above the plot for the label of a tick at the very top of the bar, which
-    # pyqtgraph must also be allowed to draw past the end of the axis.
-    half = QFontMetricsF(font()).height() / 2
-    bar.axis.setStyle(hideOverlappingLabels=int(half) + 2)
-    pi.layout.setContentsMargins(m, m + half, m, m)
-    if st["cbar"].strip():
-        bar.axis.setLabel(st["cbar"], **css)
-    w._keep.append(bar)
+    if not hide_axes:
+        bar = pg.ColorBarItem(colorMap=cmap, values=(lo, hi), interactive=False,
+                              width=max(4, round(9 * pt)))
+        bar.setImageItem(img, insert_in=pi)
+        for name in ("left", "top", "bottom"):
+            bar.getAxis(name).setPen(axis_pen)
+        style_axis(bar.axis)
+        # Same design as the surface figure's bar: about five round values, ticks pointing out.
+        bar.axis.setStyle(tickLength=round(3.5 * pt), maxTickLevel=0)
+        bar.axis.setTicks([[(v, f"{v:g}") for v in nice_ticks(lo, hi, 5)], []])
+        bar.axis.setWidth(None)
+        # Room above the plot for the label of a tick at the very top of the bar, which
+        # pyqtgraph must also be allowed to draw past the end of the axis.
+        half = QFontMetricsF(font()).height() / 2
+        pi.layout.setContentsMargins(m, m + half, m, m)
+        if st["cbar"].strip():
+            bar.axis.setLabel(st["cbar"], **css)
+        w._keep.append(bar)
 
     pi.setAspectLocked(st["square"])
     pi.setXRange(x[0], x[-1], padding=0)
@@ -958,23 +959,26 @@ class FigureEditor(QDialog):
         if line_plot:
             form.addRow("Line (pt)", self._num("line", 0.1, 6, 0.1, 2))
         form.addRow("Axes (pt)", self._num("axis", 0.1, 4, 0.1, 2))
+        if self.kind == "heatmap":
+            form.addRow("Colour map", self._combo("cmap", FIG_CMAPS))
         form.addRow("Ticks", self._combo("ticks_in", [("Inside", True), ("Outside", False)]))
         form.addRow(self._check("frame", "Box frame (top and right axes)"))
         form.addRow(self._check("grid", "Grid lines"))
         if curve:
             form.addRow(self._check("fill", "Shade under curve"))
+            form.addRow(self._check("hide_axes", "Hide axes and labels"))
             form.addRow(self._check("markers", "Mark minima"))
             form.addRow("Minima labels", self._combo(
                 "labels", [(m, m) for m in FIG_LABEL_MODES]))
         elif not waveform:
-            form.addRow("Colour map", self._combo("cmap", FIG_CMAPS))
             form.addRow(self._check("contours", "Contour lines"))
             form.addRow(self._check("square", "Equal axis scaling"))
+            form.addRow(self._check("hide_axes", "Hide axes and labels"))
             form.addRow(self._check("markers", "Mark best triads"))
             form.addRow("Triad labels", self._combo(
                 "labels", [(m, m) for m in FIG_LABEL_MODES]))
         else:
-            form.addRow(self._check("wave_only", "Wave shape only (hide axes and labels)"))
+            form.addRow(self._check("hide_axes", "Hide axes and labels"))
             section("RANGE")
             form.addRow("Cycles", self._num("cycles", 1, 20, 1, 0))
 

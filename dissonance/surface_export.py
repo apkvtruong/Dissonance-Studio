@@ -29,7 +29,7 @@ SURFACE_DEFAULTS = dict(
     zlabel="Sensory Dissonance", cbar="Sensory Dissonance (Normalized)",
     font="Times New Roman", size=9.0, axis=0.8, cmap="viridis", shading=False,
     floor=True, zaxis=True, colorbar=True, markers=True, labels="None",
-    zscale=1.1, azimuth=68.0, elevation=40.0, distance=4.2,
+    hide_axes=False, zscale=1.1, azimuth=68.0, elevation=40.0, distance=4.2,
     width=6.0, height=4.5, dpi=600, fmt="pdf",
 )
 SURFACE_CAMERA_KEYS = ("azimuth", "elevation", "distance")
@@ -278,18 +278,20 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False,
     z = data["z_3d"]
     lo, hi = renderer.levels()
     raw, href = renderer.raw, renderer.height_ref()
+    hide_axes = st.get("hide_axes", False)
+    show_colorbar = st["colorbar"] and not hide_axes
     # Raw numbers can be far from 1, so they get their own ticks and significant-digit text.
     fmt = format_raw if raw else (lambda v: f"{v:g}")
     bar_w = 0.0
-    if st["colorbar"]:
+    if show_colorbar:
         bar_ticks = raw_ticks(lo, hi, 5) if raw else nice_ticks(lo, hi, 5)
         label_w = max(fm.horizontalAdvance(fmt(v)) for v in bar_ticks)
         bar_w = 9 * pt + tick_len + gap + label_w + m
         if st["cbar"].strip():
             bar_w += _html_doc(st["cbar"], font()).size().height() + gap
 
-    bar_block = bar_w - m if st["colorbar"] else 0.0
-    sep = 4 * gap if st["colorbar"] else 0.0
+    bar_block = bar_w - m if show_colorbar else 0.0
+    sep = 4 * gap if show_colorbar else 0.0
     area = QRectF(m, top, W - 2 * m - bar_block - sep, H - top - m)
     aspect = area.width() / max(area.height(), 1.0)
     if lock is not None and "box" in lock:
@@ -326,6 +328,10 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False,
         return QPointF(d.x() / n, d.y() / n)
 
     th = fm.height()
+    floor_axes = () if hide_axes else (
+        ("x", data["x_3d"], st["xlabel"]),
+        ("y", data["y_3d"], st["ylabel"]),
+    )
 
     def scene(p, L, image, mark):
         """Surface, axes and markers laid out by *L*; *mark(rect)* records extent."""
@@ -353,20 +359,20 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False,
             mark(QRectF(cx - hw, cy - hh, 2 * hw, 2 * hh))
 
         # Floor axes: draw each along whichever edge sits nearer the viewer.
-        centre = P(0, 0, 0)
+        centre = P(0, 0, 0) if not hide_axes else None
         used = {}
         picks = {}
-        for along in ("x", "y"):
-            edges = []
-            for e in (-1.0, 1.0):
-                a = P(-1, e, 0) if along == "x" else P(e, -1, 0)
-                b = P(1, e, 0) if along == "x" else P(e, 1, 0)
-                if a is not None and b is not None:
-                    edges.append(((a.y() + b.y()) / 2, e, a, b))
-            if edges:
-                picks[along] = max(edges, key=lambda t: t[0])
-        for along, values, axis_title in (("x", data["x_3d"], st["xlabel"]),
-                                          ("y", data["y_3d"], st["ylabel"])):
+        if not hide_axes:
+            for along in ("x", "y"):
+                edges = []
+                for e in (-1.0, 1.0):
+                    a = P(-1, e, 0) if along == "x" else P(e, -1, 0)
+                    b = P(1, e, 0) if along == "x" else P(e, 1, 0)
+                    if a is not None and b is not None:
+                        edges.append(((a.y() + b.y()) / 2, e, a, b))
+                if edges:
+                    picks[along] = max(edges, key=lambda t: t[0])
+        for along, values, axis_title in floor_axes:
             if along not in picks or centre is None:
                 continue
             _, e, a, b = picks[along]
@@ -405,7 +411,7 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False,
 
         # Vertical dissonance axis on the leftmost side corner: never the front corner
         # both floor axes meet at, never the back one where it would cross the surface.
-        if st["zaxis"] and centre is not None:
+        if not hide_axes and st["zaxis"] and centre is not None:
             ex, ey = used.get("x", -1.0), used.get("y", -1.0)
             sides = [(P(c[0], c[1], 0), c) for c in ((ey, -ex), (-ey, ex))]
             sides = [s for s in sides if s[0] is not None]
@@ -549,7 +555,7 @@ def paint_surface_figure(p, renderer, st, W, H, ppi, img_scale=1.0, final=False,
     scene(p, L, image, lambda r: None)
     p.restore()
 
-    if st["colorbar"]:
+    if show_colorbar:
         bar = QRectF(C.right() + shift_x + sep, D.top() + shift_y + D.height() * 0.1,
                      9 * pt, D.height() * 0.8)
         cmap = pg.colormap.get(st["cmap"])
@@ -615,6 +621,7 @@ class SurfaceEditor(FigureEditor):
         form.addRow(self._check("floor", "Floor grid"))
         form.addRow(self._check("zaxis", "Dissonance axis"))
         form.addRow(self._check("colorbar", "Colour bar"))
+        form.addRow(self._check("hide_axes", "Hide axes and labels"))
         form.addRow(self._check("markers", "Mark best triads"))
         form.addRow("Triad labels", self._combo("labels", [(m, m) for m in FIG_LABEL_MODES]))
         angle = QLabel("The view angle is taken from the Surface tab — rotate "
