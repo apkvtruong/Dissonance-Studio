@@ -206,7 +206,7 @@ class CurveView(MarkerMixin, pg.PlotWidget):
         self._from_y = self._to_y = None
         self._sweep_curves = None
 
-        self._morph = progress_animation(self, 170, self._morph_step, QEasingCurve.OutCubic)
+        self._morph = progress_animation(self, 320, self._morph_step, QEasingCurve.OutCubic)
         self._range_anim = progress_animation(self, 420, self._range_step, QEasingCurve.OutCubic)
         self._range_from = self._range_to = None
         self._init_markers(self.hoveredMinimum)
@@ -884,9 +884,13 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
 
         self._labels = []
         self._x = self._y = self._z = None
+        self._shown_z = self._shown_levels = None
+        self._morph_from = self._morph_to = None
+        self._morph_from_levels = self._morph_to_levels = None
         self._tri = (np.array([]), np.array([]))
         self._ring_size, self._ring_alpha = 20, 0.95
         self._init_markers(self.hoveredTriad)
+        self._morph = progress_animation(self, 320, self._morph_step, QEasingCurve.OutCubic)
         self._place_timer = QTimer(self)
         self._place_timer.setSingleShot(True)
         self._place_timer.setInterval(60)
@@ -922,14 +926,34 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
         self._readout.setColor(theme.TEXT)
         self._refresh_markers()
 
-    def setData(self, x, y, z, tri_x, tri_y, tri_z, levels=None):
+    def setData(self, x, y, z, tri_x, tri_y, tri_z, levels=None, animate=False):
         """*levels* fixes the colour range (a running sweep); by default it spans *z*."""
+        first_data = self._x is None
+        same_grid = (self._x is not None and self._shown_z is not None
+                     and self._shown_z.shape == z.shape
+                     and np.array_equal(self._x, x) and np.array_equal(self._y, y))
         self._x, self._y, self._z = x, y, z
         self._tri = (np.asarray(tri_x), np.asarray(tri_y))
-        self.img.setImage(z, autoLevels=False)
+        target_levels = (tuple(float(value) for value in levels) if levels is not None else
+                         (float(z.min()), float(z.max())))
+        if animate and same_grid:
+            self._morph_from = self._shown_z.copy()
+            self._morph_to = np.asarray(z)
+            self._morph_from_levels = self._shown_levels
+            self._morph_to_levels = target_levels
+            self._morph.stop()
+            self._morph_step(0.0)
+            self._morph.start()
+        else:
+            self._morph.stop()
+            self._shown_z = np.asarray(z)
+            self._shown_levels = target_levels
+            self.img.setImage(self._shown_z, autoLevels=False)
+            self.img.setLevels(self._shown_levels)
         self.img.setRect(QRectF(x[0], y[0], x[-1] - x[0], y[-1] - y[0]))
         self._limit_to_home()
-        self.img.setLevels(levels if levels is not None else (float(z.min()), float(z.max())))
+        if first_data:
+            self._show_home()
 
         pi = self.getPlotItem()
         n = len(tri_x)
@@ -946,6 +970,23 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
         self._refresh_dots()
         self._refresh_markers()
         self._place_timer.start()
+
+    def _morph_step(self, t):
+        if self._morph_from is None or self._morph_to is None:
+            return
+        t = float(t)
+        self._shown_z = self._morph_from + (self._morph_to - self._morph_from) * t
+        self._shown_levels = tuple(
+            start + (end - start) * t
+            for start, end in zip(self._morph_from_levels, self._morph_to_levels))
+        self.img.setImage(self._shown_z, autoLevels=False)
+        self.img.setLevels(self._shown_levels)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self._x is not None and self._at_home:
+            self._limit_to_home()
+            self._show_home()
 
     def setContours(self, contours):
         """*contours*: (scale, [QPainterPath per level]) from contour_paths(), or None to hide."""

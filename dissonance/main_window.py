@@ -786,7 +786,7 @@ class MainWindow(QMainWindow):
             self.voice_seg.setColor(i, card.color)
 
     def _switch_tab(self, index, animate=True):
-        self._ensure_view(index)
+        self._ensure_view(index, animate=animate and index == 2)
         if self.stack.currentIndex() != index:
             if animate:
                 crossfade(self.stack, lambda: self.stack.setCurrentIndex(index), 200)
@@ -1337,7 +1337,7 @@ class MainWindow(QMainWindow):
                                       coarse=self._dragging, levels=levels,
                                       vs_reference=vs_reference)
         elif index == 2:
-            self.heatmap_view.setData(x, y, z, tx, ty, tz, levels=levels)
+            self.heatmap_view.setData(x, y, z, tx, ty, tz, levels=levels, animate=animate)
             self.heatmap_view.setContours(self._contours)
 
     def _highlight_triad(self, bc):

@@ -233,7 +233,7 @@ if HAS_GL:
             self._hover_timer.setInterval(8)
             self._hover_timer.timeout.connect(self._probe)
 
-            self._morph = progress_animation(self, 180, self._morph_step, QEasingCurve.OutCubic)
+            self._morph = progress_animation(self, 320, self._morph_step, QEasingCurve.OutCubic)
             self._morph_from = self._morph_to = None
 
             self._cam = progress_animation(self, 650, self._cam_step, QEasingCurve.InOutCubic)
