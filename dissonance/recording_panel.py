@@ -293,19 +293,17 @@ class RecordingDialog(QDialog):
     """Pick a voice's partials from a recording's spectrum.
 
     *recording* is a recording.Recording; *engine* (an AudioEngine, optional) plays the
-    range and the chosen partials, the latter plucked or with *envelope* (a custom
-    audio.Envelope). After accept(), partials(), reference_hz() and
+    range and the chosen partials. After accept(), partials(), reference_hz() and
     set_fundamental() describe the result."""
 
     MIN_VIEW_SAMPLES = 64       # the waveform's closest zoom
     WAVE_COLUMNS = 1600         # waveform columns across the visible time
 
-    def __init__(self, recording, letter, color, engine=None, parent=None, envelope=None):
+    def __init__(self, recording, letter, color, engine=None, parent=None):
         super().__init__(parent)
         self.rec = recording
         self.color = QColor(color)
         self.engine = engine
-        self.envelope = envelope
         self.analysis = None
         self.selected = set()           # indices into analysis.peaks
         self.reference = None           # index, or None for the lowest selected
@@ -790,8 +788,7 @@ class RecordingDialog(QDialog):
         if self.engine is None or not ratios or hz is None:
             return
         self.engine.play(synthesize_multi([({"freq": ratios, "amp": amps}, 1.0)], hz,
-                                          style="Pluck" if self.envelope is None
-                                          else self.envelope))
+                                          style="Pluck"))
         self._played = True
 
     def done(self, result):

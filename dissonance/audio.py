@@ -7,8 +7,6 @@ import sys
 import threading
 import time
 import wave
-from dataclasses import dataclass
-from typing import ClassVar
 
 import numpy as np
 import sounddevice as sd
@@ -29,100 +27,20 @@ PLAY_STYLES = {
 ARPEGGIO_GAP = 0.22
 END_FADE = 0.05         # release of a sustained sound, in seconds
 DECAY_TAIL = 0.6        # a decaying sound eases to silence over this last stretch
-MIN_RAMP = 0.002        # shortest envelope stage, so no level change is a step
-
-
-@dataclass(frozen=True)
-class Envelope:
-    """A custom ADSR envelope shared by every synthesized sound that uses it.
-
-    While a note is held its level rises linearly from 0 to 1 over *attack* seconds,
-    falls linearly to *sustain* (0-1) over *decay* seconds and stays there; on release
-    it falls linearly from wherever it is to 0 over *release* seconds. A clicked sound
-    lasts *length* seconds, its release included. Stages shorter than MIN_RAMP take
-    MIN_RAMP, so a 0 s stage is as abrupt as possible without clicking.
-    """
-
-    attack: float = 0.01
-    decay: float = 0.3
-    sustain: float = 0.6
-    release: float = 0.3
-    length: float = 1.5
-
-    LIMITS: ClassVar[dict] = dict(attack=(0.0, 10.0), decay=(0.0, 10.0),
-                                  sustain=(0.0, 1.0), release=(0.0, 10.0),
-                                  length=(0.05, 60.0))
-
-    def __post_init__(self):
-        for name, (low, high) in self.LIMITS.items():
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise TypeError(f"{name} must be a number")
-            value = float(value)
-            if not (math.isfinite(value) and low <= value <= high):
-                raise ValueError(f"{name} must be between {low:g} and {high:g}")
-            object.__setattr__(self, name, value)
-
-    def stages(self):
-        """Effective (attack, decay, release) seconds, each at least MIN_RAMP."""
-        return (max(self.attack, MIN_RAMP), max(self.decay, MIN_RAMP),
-                max(self.release, MIN_RAMP))
-
-    def finite_release(self, length):
-        """The release of a sound *length* seconds long: at most half of it."""
-        return min(self.stages()[2], length / 2)
-
-    def held(self, t):
-        """Level at *t* seconds after the onset (an array) while the note is held."""
-        attack, decay, _ = self.stages()
-        return np.interp(t, (0.0, attack, attack + decay), (0.0, 1.0, self.sustain),
-                         left=0.0, right=self.sustain)
-
-    def levels(self, t, gate=None, release=None):
-        """Level at times *t* (seconds after the onset) of a note released *gate*
-        seconds after the onset (None: still held), over *release* seconds (by default
-        its own release)."""
-        t = np.asarray(t, dtype=float)
-        env = self.held(t)
-        if gate is None:
-            return env
-        release = self.stages()[2] if release is None else max(float(release), 1e-9)
-        start = float(self.held(float(gate)))
-        fall = start * np.clip(1.0 - (t - gate) / release, 0.0, 1.0)
-        return np.where(t >= gate, fall, env)
-
-    def is_silent_after(self, t):
-        """Whether a held note is, and stays, silent from *t* seconds after its onset."""
-        attack, decay, _ = self.stages()
-        return self.sustain == 0.0 and t >= attack + decay
-
-
-def style_name(style):
-    """A playback style's display name: a PLAY_STYLES name, or Custom for an Envelope."""
-    return "Custom" if isinstance(style, Envelope) else str(style)
 
 
 def synthesize_multi(spectra_and_ratios, ref_freq, duration=None, style="Sustain",
                      arpeggio=False):
     """Synthesize voices, each with its own spectrum and pitch ratio.
 
-    *style* picks the envelope: a PLAY_STYLES name or an Envelope, whose release ends
-    the sound; *arpeggio* brings the voices in from the lowest pitch to the highest,
-    ARPEGGIO_GAP apart.
+    *style* picks the envelope (see PLAY_STYLES); *arpeggio* brings the voices in from
+    the lowest pitch to the highest, ARPEGGIO_GAP apart.
     """
-    envelope = style if isinstance(style, Envelope) else None
-    if envelope is None:
-        attack, decay, default_len = PLAY_STYLES[style]
-    else:
-        attack, decay, default_len = None, None, envelope.length
+    attack, decay, default_len = PLAY_STYLES[style]
     duration = default_len if duration is None else duration
     gap = ARPEGGIO_GAP if arpeggio and len(spectra_and_ratios) > 1 else 0.0
     n = int(SAMPLE_RATE * (duration + gap * (len(spectra_and_ratios) - 1)))
     t = np.arange(n) / SAMPLE_RATE
-    if envelope is not None:
-        # Every voice is released together, reaching 0 on the last sample.
-        release = envelope.finite_release(duration)
-        gate = (n - 1) / SAMPLE_RATE - release
 
     signal = np.zeros(n)
     order = sorted(range(len(spectra_and_ratios)), key=lambda i: spectra_and_ratios[i][1])
@@ -131,10 +49,7 @@ def synthesize_multi(spectra_and_ratios, ref_freq, duration=None, style="Sustain
         local = t - entry[v]
         on = local >= 0.0
         lt = np.where(on, local, 0.0)
-        if envelope is None:
-            onset = np.clip(lt / attack, 0.0, 1.0) * on
-        else:
-            onset = envelope.levels(local, gate - entry[v], release)
+        onset = np.clip(lt / attack, 0.0, 1.0) * on
         base = ref_freq * ratio
         freq_ratios = np.array(spectrum["freq"])
         amps = np.array(spectrum["amp"])
@@ -148,12 +63,11 @@ def synthesize_multi(spectra_and_ratios, ref_freq, duration=None, style="Sustain
     peak = np.max(np.abs(signal))
     if peak > 0:
         signal = signal / peak * 0.7
-    # A custom envelope's release already ends the sound; the stock styles fade out here.
-    if envelope is None and decay is None:
+    if decay is None:
         fade = min(int(END_FADE * SAMPLE_RATE), n // 2)
         if fade > 0:
             signal[-fade:] *= np.linspace(1, 0, fade)
-    elif envelope is None:
+    else:
         # Raised-cosine taper, so a decay never ends on an audible edge.
         fade = min(int(DECAY_TAIL * SAMPLE_RATE), n // 2)
         if fade > 0:
@@ -202,13 +116,9 @@ class _Glide:
     ATTACK = 0.05    # the same fade-in as a Sustain click
     RELEASE = 0.06
 
-    def __init__(self, voices, ref_freq, loudest=(), envelope=None):
+    def __init__(self, voices, ref_freq, loudest=()):
         """*loudest*: other spectra the glide may change to; its level is set so even
-        the loudest of them doesn't clip. *envelope*: a custom Envelope, held until
-        the glide is released, instead of the plain fade in and out."""
-        self.envelope = envelope
-        self.pos = 0            # samples rendered, for the envelope
-        self.gate = None        # seconds from the onset to the envelope's release
+        the loudest of them doesn't clip."""
         self.fr, self.amp = self._partials(voices)
         self.owner = np.concatenate([np.full(len(spec["freq"]), v)
                                      for v, (spec, _) in enumerate(voices)])
@@ -278,29 +188,15 @@ class _Glide:
         if damp.any():
             out += (ph @ damp) * ramp[:, 0]
         self.cur, self.fr, self.amp, self.ref = new, fr_new, amp_new, ref_new
-        if self.envelope is not None:
-            env = self._enveloped(n)
-        else:
-            step = (-1.0 / (self.RELEASE * SAMPLE_RATE) if self.releasing
-                    else 1.0 / (self.ATTACK * SAMPLE_RATE))
-            env = np.clip(self.env + step * np.arange(1, n + 1), 0.0, 1.0)
-            self.env = float(env[-1])
-            if self.releasing and self.env <= 0.0:
-                self.done = True
+        step = (-1.0 / (self.RELEASE * SAMPLE_RATE) if self.releasing
+                else 1.0 / (self.ATTACK * SAMPLE_RATE))
+        env = np.clip(self.env + step * np.arange(1, n + 1), 0.0, 1.0)
+        self.env = float(env[-1])
+        if self.releasing and self.env <= 0.0:
+            self.done = True
         out *= env
         out *= self.scale
         return out
-
-    def _enveloped(self, n):
-        if self.releasing and self.gate is None:
-            self.gate = self.pos / SAMPLE_RATE
-        t = (self.pos + np.arange(n)) / SAMPLE_RATE
-        env = self.envelope.levels(t, self.gate)
-        self.pos += n
-        self.env = float(env[-1])
-        if self.gate is not None and t[-1] - self.gate >= self.envelope.stages()[2]:
-            self.done = True
-        return env
 
 
 class _Note:
@@ -312,12 +208,7 @@ class _Note:
     DIRECT_BLOCK = 65536   # samples x partials per temporary block in direct rendering
 
     def __init__(self, spectrum, ratio, ref_freq, style, velocity):
-        """*style*: a PLAY_STYLES name, or an Envelope held until release()."""
-        self.envelope = style if isinstance(style, Envelope) else None
-        if self.envelope is None:
-            attack, decay, duration = PLAY_STYLES[style]
-        else:
-            attack, decay, duration = self.envelope.stages()[0], None, None
+        attack, decay, duration = PLAY_STYLES[style]
         ratio, ref_freq, velocity = float(ratio), float(ref_freq), float(velocity)
         if (not math.isfinite(ratio) or ratio <= 0
                 or not math.isfinite(ref_freq) or ref_freq <= 0
@@ -353,14 +244,12 @@ class _Note:
         self.pos = 0
         self.release_pos = None
         self.release_gain = 1.0
-        self.gate = None        # seconds from the onset to a custom envelope's release
         self.done = False
 
     def release(self):
         if self.release_pos is None:
             self.release_pos = 0
             self.release_gain = min(self.pos / self.attack, 1.0)
-            self.gate = self.pos / SAMPLE_RATE
 
     def level(self):
         """Estimated RMS of the note at its current position, before the volume: the
@@ -369,11 +258,6 @@ class _Note:
         if self.done:
             return 0.0
         t = self.pos / SAMPLE_RATE
-        if self.envelope is not None:
-            if self.gate is None:
-                t = max(t, self.envelope.stages()[0])
-            env = float(self.envelope.levels(t, self.gate))
-            return env * math.sqrt(float(self.amp @ self.amp) / 2)
         amp = self.amp if self.decay is None else self.amp * np.exp(-t * self.decay)
         env = 1.0
         if self.release_pos is not None:
@@ -387,9 +271,8 @@ class _Note:
 
     def audible(self, threshold):
         """Whether the note still sounds at *threshold* RMS or more; an unreleased
-        stock sustain always does, since it holds until its key is released."""
-        if (self.envelope is None and self.decay is None and self.release_pos is None
-                and not self.done):
+        sustain always does, since it holds until its key is released."""
+        if self.decay is None and self.release_pos is None and not self.done:
             return True
         return self.level() >= threshold
 
@@ -428,21 +311,6 @@ class _Note:
                 block *= np.exp(decay, out=decay)
             out += block @ self.amp[s:s + step]
 
-    def _envelope_levels(self, n):
-        """The custom envelope over the next *n* samples (a constant while sustaining);
-        marks the note done once it has fallen silent for good."""
-        envelope = self.envelope
-        attack, decay, release = envelope.stages()
-        t0 = self.pos / SAMPLE_RATE
-        if self.gate is None and t0 >= attack + decay:
-            self.done = envelope.is_silent_after(t0)
-            return envelope.sustain
-        t = (self.pos + np.arange(n)) / SAMPLE_RATE
-        env = envelope.levels(t, self.gate)
-        if self.gate is not None and t[-1] - self.gate >= release:
-            self.done = True
-        return env
-
     def render(self, frames):
         result = np.zeros(frames)
         n = frames if self.length is None else min(frames, self.length - self.pos)
@@ -452,10 +320,8 @@ class _Note:
         samples = None
         env = None
         fade = self.tail
-        if self.envelope is not None:
-            env = self._envelope_levels(n)
         # Past the attack, before any release or tail, the envelope is exactly 1.
-        elif (self.release_pos is not None or self.pos < self.attack
+        if (self.release_pos is not None or self.pos < self.attack
                 or (fade > 1 and self.pos + n > self.length - fade)):
             samples = self.pos + np.arange(n)
             env = np.clip(samples / self.attack, 0.0, 1.0)
@@ -526,8 +392,7 @@ class AudioEngine(QObject):
     def note_on(self, spectrum, ratio, ref_freq, style="Pluck", velocity=1.0):
         """Start an independent fixed-pitch note; return an opaque handle or None.
 
-        Velocity is normalized MIDI gain in [0, 1]; *style* is a PLAY_STYLES name or an
-        Envelope. Limits: 64 notes, 256 partials
+        Velocity is normalized MIDI gain in [0, 1]. Limits: 64 notes, 256 partials
         per spectrum, 2048 audible partials in total. Invalid inputs, exhausted
         capacity and unavailable output emit failed; voices are not stolen.
         """
@@ -554,8 +419,7 @@ class AudioEngine(QObject):
         return note
 
     def note_off(self, handle, force=False):
-        """Release a held Sustain or custom envelope; Pluck rings naturally unless
-        force is True."""
+        """Release a held Sustain; Pluck rings naturally unless force is True."""
         with self._lock:
             for note in self._notes:
                 if note is handle and (force or note.decay is None):
@@ -581,13 +445,11 @@ class AudioEngine(QObject):
         self._quiet_since = None
         return True
 
-    def glide_begin(self, voices, ref_freq, loudest=(), envelope=None):
-        """Start a held sound that can glide; returns its handle, or None without audio.
-
-        *envelope*: a custom Envelope to shape it, instead of a plain fade in and out."""
+    def glide_begin(self, voices, ref_freq, loudest=()):
+        """Start a held sound that can glide; returns its handle, or None without audio."""
         if not self._open():
             return None
-        glide = _Glide(voices, ref_freq, loudest, envelope)
+        glide = _Glide(voices, ref_freq, loudest)
         with self._lock:
             for c in self._clips:
                 c.fade(self.XFADE)

@@ -11,14 +11,14 @@ import numpy as np
 
 from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout,
                                QLabel, QMainWindow, QScrollArea, QSizePolicy, QSlider,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from . import theme
 from .animation import ANIMATION_DEFAULTS
-from .audio import AudioEngine, PLAY_STYLES, style_name, synthesize_multi, write_wav
+from .audio import AudioEngine, PLAY_STYLES, synthesize_multi, write_wav
 from .chordlist import chord_ratios, ChordListPage, ChordListStore
 from .export import (FIGURE_COMMON, FIGURE_DEFAULTS, FigureEditor, reveal_in_folder,
                      safe_filename)
@@ -35,7 +35,6 @@ from .recording_panel import RecordingDialog
 from .scale import kbm_text, scala_text, ScaleStore, toggle_degree
 from .scale_panel import ScalePopover
 from .scale_player import ScalePlayer
-from .sound_panel import SoundControls
 from .results import DetailPanel, ResultList
 from .spectrum import PresetPopover, SpectrumCard
 from .surface import HAS_GL, SurfaceView
@@ -112,7 +111,7 @@ class MainWindow(QMainWindow):
     VIEW_HINTS = (
         "click to hear  \u00b7  drag to glide  \u00b7  shift-drag to pan  \u00b7  scroll to zoom",
         "drag to rotate  \u00b7  scroll to zoom  \u00b7  click the surface to hear the triad",
-        "",
+        "click to hear  \u00b7  drag to glide  \u00b7  shift-drag to pan  \u00b7  scroll to zoom",
         "\u25b6 plays a chord with the current sound  \u00b7  drag a chord by its grip to move it  \u00b7  "
         "double-click to edit it",
     )
@@ -174,7 +173,8 @@ class MainWindow(QMainWindow):
         self._debounce = self._timer(200, self._submit)
         self._slow = self._timer(160, self._show_busy)
         self._surface_wait = self._timer(120, self._show_surface_early)
-        self._glide_tick = self._timer(33, self._glide_ui)
+        self._glide_tick = self._timer(16, self._glide_ui)
+        self._glide_tick.setTimerType(Qt.PreciseTimer)
         self._warm_note = self._timer(1500, self._note_compiling)
         self._rows_timer = self._timer(125, self._flush_rows)
         self._pending_rows = {}
@@ -478,10 +478,6 @@ class MainWindow(QMainWindow):
                                tooltip="Bring the voices in one after another, then together")
         style_row.addWidget(self.arpeggio, 0)
         manual.body.addLayout(style_row)
-        self.sound_controls = SoundControls(parent=manual)
-        self.sound_controls.changed.connect(self._on_sound_changed)
-        self.sound_controls.failed.connect(lambda msg: self._notify(msg, "error"))
-        manual.body.addWidget(self.sound_controls)
         self.f_note = Field("Note A", "1.0", inline=True)
         self.f_interval = Field("A + B", "1.5", inline=True)
         self.f_triad = Field("Triad B, C", "1.25, 1.5", inline=True)
@@ -503,7 +499,6 @@ class MainWindow(QMainWindow):
         # Each style keeps its own save length, starting at the length a click plays.
         self._style_lengths = [f"{spec[2]:g}" for spec in PLAY_STYLES.values()]
         self._style_index = 0
-        self._custom_sound = False      # whether f_duration shows the custom click length
         self.style_seg.changed.connect(self._on_style_changed)
         self.f_duration = Field("Length (s)", self._style_lengths[0], inline=True)
         row.addWidget(self.f_duration, 1)
@@ -514,7 +509,6 @@ class MainWindow(QMainWindow):
         row.addWidget(btn_wav, 0)
         manual.body.addLayout(row)
         col.addWidget(manual)
-        self._on_sound_changed()
 
         # No trailing stretch: spare height goes to the spectrum editor, so the cards
         # reach the bottom like the plot and results columns.
@@ -758,6 +752,7 @@ class MainWindow(QMainWindow):
     def _set_dot(self, role):
         self._dot_role = role
         self.status_dot.setStyleSheet(f"background: {getattr(theme, role)}; border-radius: 4px;")
+        self.status_label.setStyleSheet(f"color: {theme.RED};" if role == "RED" else "")
 
     def _status(self, text, role="BLUE", kind="info"):
         self.status_label.setText(text)
@@ -1382,42 +1377,19 @@ class MainWindow(QMainWindow):
             self.detail.show_interval(rel[1], d, matches)
         else:
             self.detail.show_triad(rel[1], rel[2], d, matches)
-        played = style_name(self._play_style()["style"])
+        played = self._play_style()["style"]
         self._status(f"\u201c{chord['name']}\u201d \u00b7 {played} \u00b7 "
                      f"{note_text(ref)} ({format_hz(ref)} Hz)", "GREEN")
 
     def _on_style_changed(self, index):
         if index == self._style_index:
             return
-        if not self._custom_sound:
-            self._style_lengths[self._style_index] = self.f_duration.text()
-            self.f_duration.edit.setText(self._style_lengths[index])
+        self._style_lengths[self._style_index] = self.f_duration.text()
         self._style_index = index
-
-    def _on_sound_changed(self):
-        """A custom envelope replaces the playback style, and the WAV length follows its
-        click length; turning it off brings back the style and its own length."""
-        envelope = self.sound_controls.envelope()
-        custom = envelope is not None
-        if custom and not self._custom_sound:
-            self._style_lengths[self._style_index] = self.f_duration.text()
-        if custom:
-            self.f_duration.edit.setText(f"{envelope.length:g}")
-        elif self._custom_sound:
-            self.f_duration.edit.setText(self._style_lengths[self._style_index])
-        self._custom_sound = custom
-        self.style_seg.setEnabled(not custom)
-        dim = self.style_seg.graphicsEffect()
-        if dim is None:
-            dim = QGraphicsOpacityEffect(self.style_seg)
-            self.style_seg.setGraphicsEffect(dim)
-        dim.setOpacity(0.45 if custom else 1.0)
-        dim.setEnabled(custom)
+        self.f_duration.edit.setText(self._style_lengths[index])
 
     def _play_style(self):
-        style = self.sound_controls.envelope()
-        return dict(style=style if style is not None
-                    else list(PLAY_STYLES)[self.style_seg.currentIndex()],
+        return dict(style=list(PLAY_STYLES)[self.style_seg.currentIndex()],
                     arpeggio=self.arpeggio.isChecked())
 
     def _show_overtones(self, animate=False):
@@ -1720,8 +1692,7 @@ class MainWindow(QMainWindow):
             return
         finally:
             QApplication.restoreOverrideCursor()
-        dialog = RecordingDialog(rec, card.letter, card.color, self.engine, parent=self,
-                                 envelope=self.sound_controls.envelope())
+        dialog = RecordingDialog(rec, card.letter, card.color, self.engine, parent=self)
         style_title_bar(dialog)
         try:
             if dialog.exec() != QDialog.Accepted:
@@ -1748,8 +1719,7 @@ class MainWindow(QMainWindow):
             return
         letters = "ABC"[:len(specs)]
         values = [1.0, *ratios]
-        handle = self.engine.glide_begin(list(zip(specs, values)), self.ref_freq,
-                                         envelope=self.sound_controls.envelope())
+        handle = self.engine.glide_begin(list(zip(specs, values)), self.ref_freq)
         if handle is None:
             return
         self._glide = dict(kind=kind, specs=specs, letters=letters, values=values,
@@ -1762,6 +1732,10 @@ class MainWindow(QMainWindow):
             return
         g["values"] = [1.0, *ratios]
         self.engine.glide_to(g["values"])
+        if g["kind"] == "interval":
+            self.curve_view.setPlaying(float(ratios[0]))
+        else:
+            self.heatmap_view.setPlaying((float(ratios[0]), float(ratios[1])))
         if not self._glide_tick.isActive():
             self._glide_tick.start()
 
@@ -1796,13 +1770,15 @@ class MainWindow(QMainWindow):
             r = vals[1]
             d = self._diss_at_ratio(r)
             self._status(f"{verb}  {self._interval_text(r, d)}", "GREEN")
-            self._set_sounding(("interval", r))
+            if final or not self._glide_tick.isActive():
+                self._set_sounding(("interval", r))
             self.detail.show_interval(r, d, matches)
         else:
             rb, rc = vals[1], vals[2]
             d = self._diss_at_triad(rb, rc)
             self._status(f"{verb}  {self._triad_text(rb, rc, d)}", "GREEN")
-            self._set_sounding(("triad", rb, rc))
+            if final or not self._glide_tick.isActive():
+                self._set_sounding(("triad", rb, rc))
             self.detail.show_triad(rb, rc, d, matches)
 
     # ── scale overlay ──────────────────────────────────────────────────────
@@ -2075,8 +2051,7 @@ class MainWindow(QMainWindow):
             return
         s = sw.sweep
         loudest = [v for v in (self._sweep_voices(s.start), self._sweep_voices(s.end)) if v]
-        self._sweep_glide = self.engine.glide_begin(voices, self.ref_freq, loudest,
-                                                    envelope=self.sound_controls.envelope())
+        self._sweep_glide = self.engine.glide_begin(voices, self.ref_freq, loudest)
 
     def _release_sweep_sound(self):
         if self._sweep_glide is not None:
@@ -2326,7 +2301,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.piano.prewarm)
             QTimer.singleShot(0, self.preset_pop.prewarm)
             QTimer.singleShot(0, self.sweep_pop.prewarm)
-            errors = [self.presets.load_error, self.scales.load_error, self.sound_controls.load_error]
+            errors = [self.presets.load_error, self.scales.load_error]
             if self.chords_page is not None:
                 QTimer.singleShot(0, self.chords_page.name_pop.prewarm)
                 errors.append(self.chord_store.load_error)

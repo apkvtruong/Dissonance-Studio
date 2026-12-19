@@ -112,7 +112,10 @@ class MarkerMixin:
             return
         self._playing = target
         self._refresh_markers()
-        self._play_alpha.to(1.0, 120)
+        animating_in = (self._play_alpha.running()
+                        and float(self._play_alpha._anim.endValue()) >= 1.0)
+        if self._play_alpha.value < 0.99 and not animating_in:
+            self._play_alpha.to(1.0, 120)
 
     def _set_snap(self, snap):
         if snap != self._snap:
@@ -307,6 +310,13 @@ class CurveView(MarkerMixin, pg.PlotWidget):
     def _y_at(self, x):
         y = self._shown_y if self._shown_y is not None else self._y
         return float(np.interp(x, self._x, y))
+
+    def _marker_y_at(self, x):
+        if self._mx is not None and len(self._mx):
+            k = int(np.argmin(np.abs(self._mx - x)))
+            if np.isclose(self._mx[k], x, rtol=0.0, atol=1e-12):
+                return float(self._my[k])
+        return self._y_at(x)
 
     def _rebuild_labels(self):
         pi = self.getPlotItem()
@@ -616,7 +626,7 @@ class CurveView(MarkerMixin, pg.PlotWidget):
             return
         target = self._snap if self._snap is not None else self._hl
         if target is not None:
-            self._ring.setData([target], [self._y_at(target)])
+            self._ring.setData([target], [self._marker_y_at(target)])
             self._ring.setVisible(True)
             if self._pulse.state() != QAbstractAnimation.Running:
                 self._pulse.start()
@@ -854,14 +864,17 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
         self._iso = []
         # Overlay stays white in both themes: minima sit in the dark end of the
         # colour map, so white reads better than the theme's text colour.
-        self._dots = pg.ScatterPlotItem(size=12, pen=pg.mkPen('#ffffff', width=1.4),
-                                        brush=pg.mkBrush(theme.YELLOW))
+        self._dots = pg.ScatterPlotItem()
         pi.addItem(self._dots)
-        self._ring = pg.ScatterPlotItem(size=24, brush=pg.mkBrush(0, 0, 0, 0))
-        self._play = pg.ScatterPlotItem(size=18, brush=pg.mkBrush(0, 0, 0, 0))
+        self._ring = pg.ScatterPlotItem()
+        self._ring.setZValue(1)
+        pi.addItem(self._ring, ignoreBounds=True)
+        self._play = pg.ScatterPlotItem()
+        self._play.setZValue(2)
+        pi.addItem(self._play, ignoreBounds=True)
         self._hline = pg.InfiniteLine(angle=0, movable=False)
         self._vline = pg.InfiniteLine(angle=90, movable=False)
-        for item in (self._ring, self._play, self._hline, self._vline):
+        for item in (self._hline, self._vline):
             item.setVisible(False)
             pi.addItem(item, ignoreBounds=True)
         self._readout = pg.TextItem(anchor=(0, 1))
@@ -872,6 +885,7 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
         self._labels = []
         self._x = self._y = self._z = None
         self._tri = (np.array([]), np.array([]))
+        self._ring_size, self._ring_alpha = 20, 0.95
         self._init_markers(self.hoveredTriad)
         self._place_timer = QTimer(self)
         self._place_timer.setSingleShot(True)
@@ -897,7 +911,7 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
             ax.setPen(pg.mkPen(theme.BORDER))
             ax.setTextPen(pg.mkPen(theme.SUBTEXT))
         self.img.setColorMap(theme_cmap())
-        self._dots.setBrush(pg.mkBrush(theme.YELLOW))
+        self._refresh_dots()
         cross = pg.mkPen(255, 255, 255, 90, width=1, style=Qt.DashLine)
         self._hline.setPen(cross)
         self._vline.setPen(cross)
@@ -906,7 +920,7 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
         self._readout.fill = pg.mkBrush(box)
         self._readout.border = pg.mkPen(theme.PANEL)
         self._readout.setColor(theme.TEXT)
-        self._style_playing()
+        self._refresh_markers()
 
     def setData(self, x, y, z, tri_x, tri_y, tri_z, levels=None):
         """*levels* fixes the colour range (a running sweep); by default it spans *z*."""
@@ -919,7 +933,6 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
 
         pi = self.getPlotItem()
         n = len(tri_x)
-        self._dots.setData(tri_x if n else [], tri_y if n else [])
         while len(self._labels) > n:
             pi.removeItem(self._labels.pop())
         while len(self._labels) < n:
@@ -930,6 +943,7 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
         for t, bx, cy in zip(self._labels, tri_x, tri_y):
             t.setText(f"{bx:.2f} \u00b7 {cy:.2f}")
             t.setPos(bx, cy)
+        self._refresh_dots()
         self._refresh_markers()
         self._place_timer.start()
 
@@ -1073,27 +1087,54 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
     def _refresh_markers(self):
         target = self._snap if self._snap is not None else self._hl
         if target is not None:
-            self._ring.setData([target[0]], [target[1]])
-            self._ring.setVisible(True)
             if self._pulse.state() != QAbstractAnimation.Running:
                 self._pulse.start()
         else:
-            self._ring.setVisible(False)
             self._pulse.stop()
-        if self._playing is not None:
-            self._play.setData([self._playing[0]], [self._playing[1]])
+
+        self._refresh_ring()
+        self._style_playing()
+
+    def _refresh_dots(self):
+        spots = [{'pos': (float(bx), float(cy)), 'size': 12,
+                  'pen': pg.mkPen('#ffffff', width=1.4), 'brush': pg.mkBrush(theme.YELLOW)}
+                 for bx, cy in zip(*self._tri)]
+        self._dots.setData(spots=spots)
+
+    def _refresh_ring(self):
+        target = self._snap if self._snap is not None else self._hl
+        if target is not None:
+            self._ring.setData(spots=[{
+                'pos': (float(target[0]), float(target[1])),
+                'size': self._ring_size,
+                'pen': pg.mkPen(with_alpha(theme.BLUE, self._ring_alpha), width=2.0),
+                'brush': pg.mkBrush(0, 0, 0, 0),
+            }])
+            self._ring.setVisible(True)
+        else:
+            self._ring.setData(spots=[])
+            self._ring.setVisible(False)
+
+    def _style_playing(self):
+        alpha = self._play_alpha.value
+        if self._playing is not None and alpha > 0.01:
+            self._play.setData(spots=[{
+                'pos': (float(self._playing[0]), float(self._playing[1])),
+                'size': 12,
+                'pen': pg.mkPen('#ffffff', width=1.4),
+                'brush': pg.mkBrush(theme.GREEN),
+            }])
+            self._play.setOpacity(alpha)
+            self._play.setVisible(True)
+        else:
+            self._play.setData(spots=[])
+            self._play.setVisible(False)
 
     def _pulse_step(self, t):
         s = math.sin(math.pi * float(t))
-        self._ring.setSize(20 + 9 * s)
-        self._ring.setPen(pg.mkPen(255, 255, 255, int(240 - 140 * s), width=2.0))
-
-    def _style_playing(self):
-        a = self._play_alpha.value
-        on = a > 0.01 and self._playing is not None
-        self._play.setVisible(on)
-        if on:
-            self._play.setPen(pg.mkPen(with_alpha(theme.GREEN, a), width=2.4))
+        self._ring_size = 20 + 9 * s
+        self._ring_alpha = 0.95 - 0.55 * s
+        self._refresh_ring()
 
     def _nearest_triad(self, pos):
         """The best triad within SNAP_PX of scene point *pos*, or None."""
@@ -1150,8 +1191,9 @@ class HeatmapView(MarkerMixin, pg.PlotWidget):
             return
         if not self.vb.sceneBoundingRect().contains(ev.scenePos()):
             return
-        if self._snap is not None:
-            self.picked.emit(*self._snap)
+        snap = self._nearest_triad(ev.scenePos())
+        if snap is not None:
+            self.picked.emit(*snap)
             return
         p = self.vb.mapSceneToView(ev.scenePos())
         if self._inside(p):

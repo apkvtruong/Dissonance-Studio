@@ -199,7 +199,7 @@ class PianoKeyboard(QWidget):
         self._mark = Tween(self, 60.0, 300, self._on_view)
         self._clock = QTimer(self)
         self._clock.setTimerType(Qt.PreciseTimer)
-        self._clock.setInterval(15)
+        self._clock.setInterval(16)
         self._clock.timeout.connect(self._tick)
         self._last = 0.0
 

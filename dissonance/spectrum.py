@@ -7,15 +7,92 @@ import math
 import numpy as np
 
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout,
-                               QWidget)
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import theme
 from .music import format_ratio
 from .presets import format_partials, parse_spectrum, PRESETS, PresetStore
 from .theme import mono_font, VOICE_COLORS, with_alpha
 from .widgets import Button, Field, PresetCombo, rounded, StoreNamePopover, Tween
+
+
+class WaveformPreview(QWidget):
+    """A normalized view of three fundamental cycles for the current partials."""
+
+    SAMPLE_COUNT = 1024
+    HEIGHT = 52
+    MORPH_MS = 320
+
+    def __init__(self, color, parent=None):
+        super().__init__(parent)
+        self.color = QColor(color)
+        self.samples = None
+        self._from_samples = None
+        self._morph = Tween(self, 1.0, self.MORPH_MS, self.update)
+        self.setFixedHeight(self.HEIGHT)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    @staticmethod
+    def samples_for(freqs, amps, count=SAMPLE_COUNT):
+        if not freqs or len(freqs) != len(amps):
+            return None
+        scale = max((abs(float(amp)) for amp in amps), default=0.0)
+        if scale == 0.0:
+            return np.zeros(count, dtype=float)
+        t = np.linspace(0.0, 3.0, count)
+        samples = np.zeros(count, dtype=float)
+        for freq, amp in zip(freqs, amps):
+            phase = np.remainder(float(freq) * t, 1.0)
+            samples += (float(amp) / scale) * np.sin(2.0 * math.pi * phase)
+        peak = float(np.max(np.abs(samples)))
+        return samples / peak if peak > 0.0 else samples
+
+    def setSpectrum(self, freqs, amps, valid=True, animate=False):
+        samples = self.samples_for(freqs, amps) if valid else None
+        if animate and self.isVisible() and self.samples is not None and samples is not None:
+            self._from_samples = self._shown()
+            self.samples = samples
+            self._morph.set(0.0)
+            self._morph.to(1.0, self.MORPH_MS)
+        else:
+            self._from_samples = None
+            self.samples = samples
+            self._morph.set(1.0)
+        self.update()
+
+    def _shown(self):
+        if self._from_samples is None or self._morph.value >= 1.0:
+            return self.samples
+        t = self._morph.value
+        return self._from_samples + (self.samples - self._from_samples) * t
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(theme.LINE), 1))
+        p.setBrush(QColor(theme.MANTLE))
+        p.drawRoundedRect(rect, 8, 8)
+
+        plot = rect.adjusted(10, 8, -10, -7)
+        center = plot.center().y()
+        p.setPen(QPen(QColor(theme.BORDER), 1, Qt.DashLine))
+        p.drawLine(QPointF(plot.left(), center), QPointF(plot.right(), center))
+        samples = self._shown()
+        if samples is None:
+            return
+        path = QPainterPath()
+        amplitude = plot.height() * 0.42
+        for i, sample in enumerate(samples):
+            x = plot.left() + i / (len(samples) - 1) * plot.width()
+            y = center - float(sample) * amplitude
+            if i == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
+        p.setPen(QPen(self.color, 1.8))
+        p.drawPath(path)
 
 
 class PresetPopover(StoreNamePopover):
@@ -61,7 +138,7 @@ class SpectrumEditor(QWidget):
         self._from = None
         self._hot = Tween(self, 0.0, 130, self.update)
         self.setMouseTracking(True)
-        self.setMinimumHeight(118)
+        self.setMinimumHeight(88)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self.setToolTip("Drag a partial to retune or re-weight it\n"
                         "Shift: amplitude only  \u00b7  Alt: pitch only  \u00b7  "
@@ -378,6 +455,9 @@ class SpectrumCard(QWidget):
         top.addWidget(play_btn, 0)
         lay.addLayout(top)
 
+        self.waveform = WaveformPreview(self.color)
+        lay.addWidget(self.waveform)
+
         self.editor = SpectrumEditor(self.color)
         lay.addWidget(self.editor, 1)
 
@@ -405,11 +485,6 @@ class SpectrumCard(QWidget):
         self.amp_field = Field("Amplitudes", format_partials(amps), inline=True)
         lay.addWidget(self.freq_field)
         lay.addWidget(self.amp_field)
-        self.error = QLabel()
-        self.error.setObjectName("errorText")
-        self.error.setWordWrap(True)
-        self.error.hide()
-        lay.addWidget(self.error)
 
         self._typing = QTimer(self)
         self._typing.setSingleShot(True)
@@ -638,29 +713,35 @@ class SpectrumCard(QWidget):
 
     def fill_amplitudes(self, rule):
         """Re-weight the current partials by *rule*(ratio, rank)."""
-        spec = self.get_spectrum()
-        if spec is None:
+        try:
+            freqs = [float(value.strip()) for value in self.freq_field.text().split(",")]
+        except ValueError:
             return
-        freqs = spec["freq"]
-        rank = {i: k for k, i in enumerate(np.argsort(freqs, kind="stable"))}
-        amps = [rule(f, rank[i]) for i, f in enumerate(freqs)]
+        if not freqs or any(not math.isfinite(freq) or freq <= 0 for freq in freqs):
+            return
+        freqs.sort()
+        amps = [rule(freq, rank) for rank, freq in enumerate(freqs)]
+        self._commit()
         self._morph_next = True
-        self._on_edited(list(freqs), amps)
-        self._morph_next = False
+        try:
+            self._on_edited(freqs, amps)
+        finally:
+            self._morph_next = False
         self._commit()
 
     def _refresh_preview(self):
-        spec, err = self.parsed()
+        spec, _ = self.parsed()
         ok = spec is not None
-        self.freq_field.setInvalid(not ok, err)
-        self.amp_field.setInvalid(not ok, err)
-        self.error.setText(err or "")
-        self.error.setVisible(not ok)
+        self.freq_field.setInvalid(not ok)
+        self.amp_field.setInvalid(not ok)
         self.editor.linked_to = self.source_name()
         if ok:
+            self.waveform.setSpectrum(spec["freq"], spec["amp"],
+                                      animate=self._animate_next or self._morph_next)
             self.editor.setSpectrum(spec["freq"], spec["amp"], True,
                                     animate=self._animate_next, morph=self._morph_next)
         else:
+            self.waveform.setSpectrum((), (), valid=False)
             self.editor.setSpectrum(self.editor.freqs, self.editor.amps, False)
 
     def parsed(self):

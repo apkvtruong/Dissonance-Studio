@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from PySide6.QtCore import QElapsedTimer, QObject, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QObject, QTimer, Qt, Signal
 
 from .music import note_text
 from .reference import fit_surface_height, reference_scale
@@ -313,7 +313,7 @@ class SweepController(QObject):
     stateChanged = Signal()     # engaged or playing changed
     live = Signal(bool)         # continuous updates start or stop, as in a drag
 
-    FRAME_MS = 33               # as fast as the views can follow anyway
+    FRAME_MS = 16               # approximately 60 updates per second
     PREROLL_MS = 300            # the views glide to the starting value before it moves
 
     def __init__(self, cards, parent=None, fundamental=None):
@@ -333,6 +333,7 @@ class SweepController(QObject):
         self._t0 = 0.0
         self._clock = QElapsedTimer()
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.setInterval(self.FRAME_MS)
         self._timer.timeout.connect(self._advance)
         self._preroll = QTimer(self)

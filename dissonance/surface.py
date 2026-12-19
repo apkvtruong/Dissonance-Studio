@@ -7,9 +7,10 @@ import time
 
 import numpy as np
 
-from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QSurfaceFormat, QVector3D, QVector4D
-from PySide6.QtWidgets import QLabel
+from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QPointF, QTimer, Qt,
+                            Signal)
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QSurfaceFormat, QVector3D, QVector4D
+from PySide6.QtWidgets import QLabel, QWidget
 
 import pyqtgraph as pg
 
@@ -72,7 +73,6 @@ def format_raw(v, digits=5):
 
 if HAS_GL:
 
-    from OpenGL import GL as _GL
     from pyqtgraph.opengl import MeshData as _MeshData
 
     def _vertex_normals(self, indexed=None):
@@ -103,15 +103,57 @@ if HAS_GL:
     # (right, down) in world units. Exports set their own centre and crop.
     SURFACE_PAN = (-0.08, 0.3)
 
-    # Markers are drawn without depth testing so a consonant valley stays
-    # visible even when a taller ridge sits between it and the camera.
-    ALWAYS_ON_TOP = {
-        _GL.GL_DEPTH_TEST: False,
-        _GL.GL_BLEND: True,
-        _GL.GL_ALPHA_TEST: False,
-        _GL.GL_CULL_FACE: False,
-        'glBlendFunc': (_GL.GL_SRC_ALPHA, _GL.GL_ONE_MINUS_SRC_ALPHA),
-    }
+    class _SurfaceMarkerOverlay(QWidget):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self.setAttribute(Qt.WA_TranslucentBackground)
+            self.dots = []
+            self.probe = self.hover = self.play = None
+            self.ring_size, self.ring_alpha, self.play_alpha = 22.0, 0.95, 0.0
+            self.hide()
+
+        def set_markers(self, dots, probe, hover, play, ring_size, ring_alpha, play_alpha):
+            self.dots, self.probe = dots, probe
+            self.hover, self.play = hover, play
+            self.ring_size = ring_size
+            self.ring_alpha = ring_alpha
+            self.play_alpha = play_alpha
+            self.setVisible(bool(dots) or probe is not None or hover is not None
+                            or (play is not None and play_alpha > 0.01))
+            self.update()
+
+        def set_ring(self, ring_size, ring_alpha):
+            self.ring_size = ring_size
+            self.ring_alpha = ring_alpha
+            self.update()
+
+        def paintEvent(self, ev):
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            scale = self.devicePixelRatioF()
+            painter.setPen(QPen(QColor("#ffffff"), 1.4 / scale))
+            painter.setBrush(QColor(theme.YELLOW))
+            radius = 6.3 / scale
+            for point in self.dots:
+                painter.drawEllipse(point, radius, radius)
+            if self.hover is not None:
+                painter.setBrush(Qt.NoBrush)
+                pen_width = 2.4 / scale
+                painter.setPen(QPen(with_alpha(theme.BLUE, self.ring_alpha), pen_width))
+                radius = (self.ring_size / scale - pen_width) / 2.0
+                painter.drawEllipse(self.hover, radius, radius)
+            if self.probe is not None:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(theme.BLUE)
+                radius = 7.5 / scale
+                painter.drawEllipse(self.probe, radius, radius)
+            if self.play is not None and self.play_alpha > 0.01:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(with_alpha(theme.GREEN, self.play_alpha))
+                radius = 7.5 / scale
+                painter.drawEllipse(self.play, radius, radius)
+            painter.end()
 
     def _pan_center(distance, elevation, azimuth):
         """Look-at point GLViewWidget.pan(..., 'view-upright') would give for SURFACE_PAN."""
@@ -158,7 +200,6 @@ if HAS_GL:
             self._ref_surface = None
             self._ref_data = None
             self._vs_ref = False
-            self._dots = None
             self._text = []
             self._press = None
             self._x = self._y = self._z = None
@@ -172,20 +213,15 @@ if HAS_GL:
             self._wall_key = self.Z_TICKS[1:]
             self.lit = False
             self._hover_pos = None
+            self._probe_ratio = None
             self._tri = (np.array([]), np.array([]))
             self._tri_pts = np.zeros((0, 3), dtype=np.float32)
-            self._press_snap = None
+            self._dot_positions = []
+            self._dot_positions_dirty = True
 
-            self._marks = {}
-            for key, size in (("probe", 10.0), ("hl", 18.0), ("play", 16.0)):
-                item = gl.GLScatterPlotItem(pos=np.zeros((1, 3), dtype=np.float32), size=size,
-                                            color=(1, 1, 1, 1), pxMode=True)
-                item.setGLOptions(ALWAYS_ON_TOP)
-                item.setDepthValue(20)
-                item.setVisible(False)
-                self.addItem(item)
-                self._marks[key] = item
-
+            self._marker_overlay = _SurfaceMarkerOverlay(self)
+            self._marker_overlay.setGeometry(self.rect())
+            self._marker_overlay.raise_()
             self._readout = QLabel(self)
             self._readout.setAttribute(Qt.WA_TransparentForMouseEvents)
             self._readout.setTextFormat(Qt.RichText)
@@ -193,7 +229,8 @@ if HAS_GL:
 
             self._hover_timer = QTimer(self)
             self._hover_timer.setSingleShot(True)
-            self._hover_timer.setInterval(16)
+            self._hover_timer.setTimerType(Qt.PreciseTimer)
+            self._hover_timer.setInterval(8)
             self._hover_timer.timeout.connect(self._probe)
 
             self._morph = progress_animation(self, 180, self._morph_step, QEasingCurve.OutCubic)
@@ -222,9 +259,7 @@ if HAS_GL:
             self._readout.setStyleSheet(
                 f"QLabel {{ background: {with_alpha(theme.SURFACE, 0.94).name(QColor.HexArgb)};"
                 f" border: 1px solid {theme.PANEL}; border-radius: 6px; padding: 5px 8px; }}")
-            self._marks["probe"].setData(color=QColor(theme.TEXT).getRgbF())
-            self._marks["hl"].setData(color=with_alpha(theme.BLUE, 0.9).getRgbF())
-            self._style_playing()
+            self._refresh_markers()
             if self._zs_raw is not None:
                 self._show_z(self._zs_raw)
 
@@ -283,21 +318,10 @@ if HAS_GL:
                 ]).astype(np.float32)
                 self._tri = (np.asarray(tri_x), np.asarray(tri_y))
                 self._tri_pts = pts
-                c = np.array(QColor(theme.YELLOW).getRgbF(), dtype=np.float32)
-                if self._dots is None:
-                    self._dots = gl.GLScatterPlotItem(pos=pts, size=14.0, pxMode=True,
-                                                      color=np.tile(c, (len(pts), 1)))
-                    self._dots.setGLOptions(ALWAYS_ON_TOP)
-                    self._dots.setDepthValue(10)
-                    self.addItem(self._dots)
-                else:
-                    self._dots.setData(pos=pts, color=np.tile(c, (len(pts), 1)))
-                self._dots.setVisible(True)
             else:
                 self._tri = (np.array([]), np.array([]))
                 self._tri_pts = np.zeros((0, 3), dtype=np.float32)
-                if self._dots is not None:
-                    self._dots.setVisible(False)
+            self._dot_positions_dirty = True
             self._refresh_height_axis()
             self._rebuild_labels(x, y)
             self._refresh_reference()
@@ -437,48 +461,87 @@ if HAS_GL:
         def _point(self, bx, cy):
             if self._z is None:
                 return None
-            bi = int(np.argmin(np.abs(self._x - bx)))
-            ci = int(np.argmin(np.abs(self._y - cy)))
+            tri_x, tri_y = self._tri
+            matches = np.flatnonzero((np.isclose(tri_x, bx, rtol=0, atol=1e-9)
+                                      & np.isclose(tri_y, cy, rtol=0, atol=1e-9)))
+            if matches.size:
+                return self._tri_pts[matches[:1]].copy()
+
+            def bracket(axis, value):
+                if len(axis) == 1:
+                    return 0, 0, 0.0
+                hi = int(np.clip(np.searchsorted(axis, value, side="right"), 1, len(axis) - 1))
+                lo = hi - 1
+                span = axis[hi] - axis[lo]
+                return lo, hi, float(np.clip((value - axis[lo]) / span, 0.0, 1.0))
+
+            x0, x1, tx = bracket(self._sx, bx)
+            y0, y1, ty = bracket(self._sy, cy)
+            z00, z10 = self._zs[x0, y0], self._zs[x1, y0]
+            z01, z11 = self._zs[x0, y1], self._zs[x1, y1]
+            height = ((1 - tx) * (1 - ty) * z00 + tx * (1 - ty) * z10
+                      + (1 - tx) * ty * z01 + tx * ty * z11)
             return np.array([[float(to_unit([bx], self._x)[0]), float(to_unit([cy], self._y)[0]),
-                              float(self._scene_z(float(self._z[bi, ci]))) + 0.014]],
+                              float(height) + 0.014]],
                             dtype=np.float32)
 
         def _refresh_markers(self):
-            hl = self._marks["hl"]
             target = self._snap if self._snap is not None else self._hl
-            pt = self._point(*target) if target is not None else None
-            if pt is not None:
-                hl.setData(pos=pt)
-                hl.setVisible(True)
+            mvp = self._view_projection()
+            if self._dot_positions_dirty:
+                self._dot_positions = ([self._project_point(point, mvp)
+                                        for point in self._tri_pts]
+                                       if mvp is not None else [])
+                self._dot_positions = [point for point in self._dot_positions
+                                       if point is not None]
+                self._dot_positions_dirty = False
+            probe = (self._screen_point(*self._probe_ratio, mvp=mvp)
+                     if self._probe_ratio is not None else None)
+            hover = self._screen_point(*target, mvp=mvp) if target is not None else None
+            if hover is not None:
                 if self._pulse.state() != QAbstractAnimation.Running:
                     self._pulse.start()
             else:
-                hl.setVisible(False)
                 self._pulse.stop()
-            if self._playing is not None:
-                pt = self._point(*self._playing)
-                if pt is not None:
-                    self._marks["play"].setData(pos=pt)
+            play = (self._screen_point(*self._playing, mvp=mvp)
+                    if self._playing is not None else None)
+            self._marker_overlay.set_markers(
+                self._dot_positions, probe, hover, play, getattr(self, "_ring_size", 22.0),
+                getattr(self, "_ring_alpha", 0.9), self._play_alpha.value)
+
+        def _view_projection(self):
+            if self.width() <= 0 or self.height() <= 0:
+                return None
+            viewport = self.getViewport()
+            return self.projectionMatrix(viewport, viewport) * self.viewMatrix()
+
+        def _project_point(self, point, mvp):
+            v = mvp.map(QVector4D(*(float(c) for c in point), 1.0))
+            if v.w() <= 0:
+                return None
+            return QPointF((v.x() / v.w() + 1.0) * 0.5 * self.width(),
+                           (1.0 - v.y() / v.w()) * 0.5 * self.height())
+
+        def _screen_point(self, bx, cy, mvp=None):
+            pt = self._point(bx, cy)
+            if pt is None:
+                return None
+            mvp = self._view_projection() if mvp is None else mvp
+            return None if mvp is None else self._project_point(pt[0], mvp)
 
         def _pulse_step(self, t):
             s = math.sin(math.pi * float(t))
-            self._marks["hl"].setData(size=16 + 10 * s,
-                                      color=with_alpha(theme.BLUE, 0.95 - 0.5 * s).getRgbF())
+            self._ring_size = 22 + 8 * s
+            self._ring_alpha = 0.95 - 0.5 * s
+            self._marker_overlay.set_ring(self._ring_size, self._ring_alpha)
 
         def _style_playing(self):
-            a = self._play_alpha.value
-            item = self._marks["play"]
-            on = a > 0.01 and self._playing is not None
-            item.setVisible(on)
-            if on:
-                item.setData(color=with_alpha(theme.GREEN, a).getRgbF())
+            self._refresh_markers()
 
         # ── picking and hover ──────────────────────────────────────────────
 
         def mousePressEvent(self, ev):
             self._press = ev.position()
-            self._press_snap = self._snap
-            self._hide_probe()
             super().mousePressEvent(ev)
 
         def mouseReleaseEvent(self, ev):
@@ -489,9 +552,11 @@ if HAS_GL:
             delta = ev.position() - self._press
             self._press = None
             if abs(delta.x()) > 4 or abs(delta.y()) > 4:
+                self._hide_probe()
                 return
-            if self._press_snap is not None:
-                self.picked.emit(*self._press_snap)
+            snap = self._nearest_triad(ev.position())
+            if snap is not None:
+                self.picked.emit(*snap)
                 return
             hit = self._raycast(ev.position().x(), ev.position().y())
             if hit is not None:
@@ -503,6 +568,19 @@ if HAS_GL:
                 self._hover_pos = ev.position()
                 if not self._hover_timer.isActive():
                     self._hover_timer.start()
+            else:
+                if self._probe_ratio is not None or self._snap is not None:
+                    self._hide_probe()
+                self._dot_positions_dirty = True
+                self._refresh_markers()
+
+        def resizeEvent(self, ev):
+            super().resizeEvent(ev)
+            overlay = getattr(self, "_marker_overlay", None)
+            if overlay is not None:
+                overlay.setGeometry(self.rect())
+                self._dot_positions_dirty = True
+                self._refresh_markers()
 
         def leaveEvent(self, ev):
             self._hover_pos = None
@@ -510,25 +588,24 @@ if HAS_GL:
             super().leaveEvent(ev)
 
         def _hide_probe(self):
-            self._marks["probe"].setVisible(False)
+            self._probe_ratio = None
             self._readout.hide()
             self._set_snap(None)
+            self._refresh_markers()
 
         def _nearest_triad(self, pos):
             """The best triad whose marker is within SNAP_PX of widget point *pos*."""
             if not len(self._tri_pts):
                 return None
-            w, h = self.width(), self.height()
-            viewport = self.getViewport()
-            mvp = self.projectionMatrix(viewport, viewport) * self.viewMatrix()
+            mvp = self._view_projection()
+            if mvp is None:
+                return None
             best, best_d = None, float(self.SNAP_PX)
-            for k, (gx, gy, gz) in enumerate(self._tri_pts):
-                v = mvp.map(QVector4D(float(gx), float(gy), float(gz), 1.0))
-                if v.w() <= 0:
+            for k in range(len(self._tri_pts)):
+                projected = self._project_point(self._tri_pts[k], mvp)
+                if projected is None:
                     continue
-                sx = (v.x() / v.w() + 1.0) * 0.5 * w
-                sy = (1.0 - v.y() / v.w()) * 0.5 * h
-                d = math.hypot(sx - pos.x(), sy - pos.y())
+                d = math.hypot(projected.x() - pos.x(), projected.y() - pos.y())
                 if d <= best_d:
                     best, best_d = (float(self._tri[0][k]), float(self._tri[1][k])), d
             return best
@@ -536,28 +613,32 @@ if HAS_GL:
         def _probe(self):
             pos = self._hover_pos
             snap = self._nearest_triad(pos) if pos is not None else None
-            self._set_snap(snap)
             hit = snap if snap is not None else (
                 self._raycast(pos.x(), pos.y()) if pos is not None else None)
             if hit is None:
                 self._hide_probe()
                 return
             bx, cy = hit
-            self._marks["probe"].setData(pos=self._point(bx, cy))
-            self._marks["probe"].setVisible(True)
+            self._probe_ratio = (bx, cy)
+            if snap != self._snap:
+                self._set_snap(snap)
+            else:
+                self._refresh_markers()
             d = float(self._z[int(np.argmin(np.abs(self._x - bx))),
                               int(np.argmin(np.abs(self._y - cy)))])
             # Raw readouts show significant digits (a tiny value must not read 0.000); the
             # colour still follows the normalized value.
             shown, tint = (format_raw(d), d / self._vscale) if self._raw else (f"{d:.3f}", d)
-            self._readout.setText(
+            readout = (
                 f"<div style='font-family:Consolas;font-size:11px;line-height:140%'>"
                 f"<b style='color:{VOICE_COLORS['B']}'>B {bx:.3f}</b> &nbsp;"
                 f"<b style='color:{VOICE_COLORS['C']}'>C {cy:.3f}</b><br>"
                 f"<span style='color:{theme.SUBTEXT}'>{ratio_to_interval_name(bx)} \u00b7 "
                 f"{ratio_to_interval_name(cy)}</span><br>"
                 f"<span style='color:{diss_color(tint).name()}'>diss {shown}</span></div>")
-            self._readout.adjustSize()
+            if self._readout.text() != readout:
+                self._readout.setText(readout)
+                self._readout.adjustSize()
             x = pos.x() + 16
             y = pos.y() - self._readout.height() - 10
             if x + self._readout.width() > self.width() - 6:
@@ -565,8 +646,9 @@ if HAS_GL:
             if y < 6:
                 y = pos.y() + 18
             self._readout.move(int(x), int(y))
-            self._readout.show()
-            self._readout.raise_()
+            if not self._readout.isVisible():
+                self._readout.show()
+                self._readout.raise_()
 
         def _raycast(self, px, py):
             """(B ratio, C ratio) of the surface under widget point (px, py), or None."""
@@ -720,7 +802,9 @@ if HAS_GL:
                 center = home + (center - home) * keep
             self.opts['distance'] = d_new
             self.opts['center'] = pg.Vector(*center)
+            self._dot_positions_dirty = True
             self.update()
+            self._refresh_markers()
             self._hover_timer.start()
 
         def resetView(self, animate=True):
@@ -730,7 +814,9 @@ if HAS_GL:
                 self._cam.stop()
                 self.setCameraPosition(**target)
                 self.opts['center'] = pg.Vector(center)
+                self._dot_positions_dirty = True
                 self.update()
+                self._refresh_markers()
                 return
             start_az = float(self.opts['azimuth'])
             # Take the short way round.
@@ -750,7 +836,9 @@ if HAS_GL:
             self.opts['elevation'] = e0 + (e1 - e0) * t
             self.opts['azimuth'] = a0 + (a1 - a0) * t
             self.opts['center'] = pg.Vector(c0 + (c1 - c0) * t)
+            self._dot_positions_dirty = True
             self.update()
+            self._refresh_markers()
 
 else:  # pragma: no cover - fallback when OpenGL is unavailable
 

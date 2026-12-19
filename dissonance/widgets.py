@@ -623,6 +623,7 @@ class ActivityBar(QWidget):
         self._phase = 0.0
         self._tick = QTimer(self)
         self._tick.setInterval(16)
+        self._tick.setTimerType(Qt.PreciseTimer)
         self._tick.timeout.connect(self._advance)
 
     def start(self):
@@ -1118,9 +1119,9 @@ class Card(QFrame):
 
 
 class _ThrottledHandle(QSplitterHandle):
-    """Applies a live drag at most every few tens of ms, so heavy panes repaint less."""
+    """Applies a live drag at most once per 60 Hz frame, so heavy panes can repaint."""
 
-    INTERVAL_MS = 33
+    INTERVAL_MS = 16
 
     def __init__(self, orientation, parent):
         super().__init__(orientation, parent)
@@ -1129,6 +1130,7 @@ class _ThrottledHandle(QSplitterHandle):
         self._pending = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.setInterval(self.INTERVAL_MS)
         self._timer.timeout.connect(self._apply)
 
