@@ -436,7 +436,7 @@ class MainWindow(QMainWindow):
             self.voice_stack.addWidget(card)
         self.voice_seg.changed.connect(lambda i: crossfade(
             self.voice_stack, lambda: self.voice_stack.setCurrentIndex(i), 170))
-        voices.body.addWidget(self.voice_stack)
+        voices.body.addWidget(self.voice_stack, 1)
         col.addWidget(voices, 1)
         self._label_voice_tabs()
 

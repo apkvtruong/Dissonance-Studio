@@ -30,8 +30,8 @@ class WaveformPreview(QWidget):
         self.samples = None
         self._from_samples = None
         self._morph = Tween(self, 1.0, self.MORPH_MS, self.update)
-        self.setFixedHeight(self.HEIGHT)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumHeight(self.HEIGHT)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     @staticmethod
     def samples_for(freqs, amps, count=None, normalize=True, cycles=3):
@@ -473,10 +473,10 @@ class SpectrumCard(QWidget):
         lay.addLayout(top)
 
         self.waveform = WaveformPreview(self.color)
-        lay.addWidget(self.waveform)
+        lay.addWidget(self.waveform, 1)
 
         self.editor = SpectrumEditor(self.color)
-        lay.addWidget(self.editor, 1)
+        lay.addWidget(self.editor, 3)
 
         tools = QHBoxLayout()
         tools.setSpacing(4)
